@@ -1,10 +1,15 @@
 //! macOS Accessibility (AXUIElement) live draft reader, caret/range bounds, & verified replacement.
-//! Requires macOS Accessibility permission (System Settings -> Privacy & Security -> Accessibility).
-//! Allowlist is checked BEFORE reading any AX text, and both AXRole and AXSubrole are checked
-//! to refuse AXSecureTextField (password inputs).
+//! - Frontmost app identity uses native AppKit `NSWorkspace.sharedWorkspace.frontmostApplication`
+//!   (`localizedName` + `bundleIdentifier` + `processIdentifier`) via the Objective-C runtime —
+//!   zero subprocess spawning and zero macOS Automation permission prompts.
+//! - Window title is read via `AXUIElementCreateApplication(pid)` ONLY after the app matches
+//!   the allowlist (or for allowlisted terminals).
+//! - Clipboard non-text check uses native `NSPasteboard.generalPasteboard.types`, and paste
+//!   fallback uses native `CGEventCreateKeyboardEvent` / `CGEventPost` (zero `osascript`).
+//! - Refuses `AXSecureTextField` (password inputs) at the AX layer.
 
 use super::{FocusedDraft, ObservedTarget, PrivacyPolicy, ScreenRect};
-use std::ffi::c_void;
+use std::ffi::{CStr, c_char, c_void};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -13,6 +18,10 @@ type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
 type AXUIElementRef = *const c_void;
 type AXValueRef = *const c_void;
+type CGEventRef = *mut c_void;
+type Id = *mut c_void;
+type Sel = *const c_void;
+type Class = *const c_void;
 type AXError = i32;
 type AXValueType = u32;
 
@@ -22,6 +31,11 @@ const K_AX_VALUE_CGPOINT_TYPE: AXValueType = 1;
 const K_AX_VALUE_CGSIZE_TYPE: AXValueType = 2;
 const K_AX_VALUE_CGRECT_TYPE: AXValueType = 3;
 const K_AX_VALUE_CFRANGE_TYPE: AXValueType = 4;
+
+const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+const K_VK_ANSI_A: u16 = 0x00;
+const K_VK_ANSI_V: u16 = 0x09;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -55,6 +69,7 @@ struct CGRect {
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
@@ -95,6 +110,126 @@ unsafe extern "C" {
         encoding: u32,
     ) -> bool;
     fn CFRelease(cf: CFTypeRef);
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventCreateKeyboardEvent(
+        source: *const c_void,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> CGEventRef;
+    fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    fn CGEventPost(tap: u32, event: CGEventRef);
+}
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> Class;
+    fn sel_registerName(name: *const c_char) -> Sel;
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+    fn objc_msgSend();
+}
+
+struct AutoreleasePool(*mut c_void);
+impl AutoreleasePool {
+    fn new() -> Self {
+        Self(unsafe { objc_autoreleasePoolPush() })
+    }
+}
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        unsafe { objc_autoreleasePoolPop(self.0) };
+    }
+}
+
+unsafe fn msg_send_0_id(obj: *const c_void, sel: Sel) -> Id {
+    let f: unsafe extern "C" fn(*const c_void, Sel) -> Id =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel) }
+}
+
+unsafe fn msg_send_0_i32(obj: *const c_void, sel: Sel) -> i32 {
+    let f: unsafe extern "C" fn(*const c_void, Sel) -> i32 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel) }
+}
+
+unsafe fn msg_send_0_usize(obj: *const c_void, sel: Sel) -> usize {
+    let f: unsafe extern "C" fn(*const c_void, Sel) -> usize =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel) }
+}
+
+unsafe fn msg_send_0_cstr(obj: *const c_void, sel: Sel) -> *const c_char {
+    let f: unsafe extern "C" fn(*const c_void, Sel) -> *const c_char =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel) }
+}
+
+unsafe fn msg_send_1_usize_id(obj: *const c_void, sel: Sel, idx: usize) -> Id {
+    let f: unsafe extern "C" fn(*const c_void, Sel, usize) -> Id =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel, idx) }
+}
+
+fn nsstring_to_string(ns: Id) -> Option<String> {
+    if ns.is_null() {
+        return None;
+    }
+    unsafe {
+        let sel = sel_registerName(c"UTF8String".as_ptr());
+        let ptr = msg_send_0_cstr(ns, sel);
+        if ptr.is_null() {
+            return None;
+        }
+        Some(CStr::from_ptr(ptr).to_string_lossy().into_owned())
+    }
+}
+
+/// Native AppKit `NSWorkspace.sharedWorkspace.frontmostApplication` lookup.
+/// Returns `(identity, pid)` with zero subprocesses and zero Automation permission prompts.
+fn frontmost_app_identity_and_pid() -> Option<(String, i32)> {
+    let _pool = AutoreleasePool::new();
+    unsafe {
+        let ws_cls = objc_getClass(c"NSWorkspace".as_ptr());
+        if ws_cls.is_null() {
+            return None;
+        }
+        let ws = msg_send_0_id(ws_cls, sel_registerName(c"sharedWorkspace".as_ptr()));
+        if ws.is_null() {
+            return None;
+        }
+        let app = msg_send_0_id(ws, sel_registerName(c"frontmostApplication".as_ptr()));
+        if app.is_null() {
+            return None;
+        }
+        let name = nsstring_to_string(msg_send_0_id(
+            app,
+            sel_registerName(c"localizedName".as_ptr()),
+        ))
+        .unwrap_or_default();
+        let bundle_id = nsstring_to_string(msg_send_0_id(
+            app,
+            sel_registerName(c"bundleIdentifier".as_ptr()),
+        ))
+        .unwrap_or_default();
+        let pid = msg_send_0_i32(app, sel_registerName(c"processIdentifier".as_ptr()));
+
+        if name.is_empty() && bundle_id.is_empty() {
+            return None;
+        }
+        let identity = if bundle_id.is_empty() {
+            name
+        } else {
+            format!("{name} ({bundle_id})")
+        };
+        Some((identity, pid))
+    }
 }
 
 fn cf_str(s: &str) -> CFStringRef {
@@ -148,6 +283,27 @@ fn copy_ax_string(el: AXUIElementRef, attr: &str) -> Option<String> {
     let out = cf_to_string(val);
     unsafe { CFRelease(val) };
     out
+}
+
+/// Read the focused window title via AX ONLY after the app identity has matched.
+fn frontmost_window_title_ax(pid: i32) -> String {
+    if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+        return String::new();
+    }
+    let app_el = unsafe { AXUIElementCreateApplication(pid) };
+    if app_el.is_null() {
+        return String::new();
+    }
+    let title = copy_ax_attr(app_el, "AXFocusedWindow")
+        .or_else(|| copy_ax_attr(app_el, "AXMainWindow"))
+        .map(|win_el| {
+            let t = copy_ax_string(win_el, "AXTitle").unwrap_or_default();
+            unsafe { CFRelease(win_el) };
+            t
+        })
+        .unwrap_or_default();
+    unsafe { CFRelease(app_el) };
+    title
 }
 
 fn ax_element_rect(el: AXUIElementRef) -> Option<ScreenRect> {
@@ -250,44 +406,18 @@ fn is_secure_field(el: AXUIElementRef) -> bool {
     role == "AXSecureTextField" || subrole == "AXSecureTextField"
 }
 
-fn frontmost_app_and_title() -> Option<(String, String)> {
-    let script = r#"tell application "System Events"
-        set p to first application process whose frontmost is true
-        set appName to name of p
-        set bundleId to ""
-        try
-            set bundleId to bundle identifier of p
-        end try
-        set winTitle to ""
-        try
-            set winTitle to name of front window of p
-        end try
-        return appName & linefeed & bundleId & linefeed & winTitle
-    end tell"#;
-    let out = Command::new("osascript").args(["-e", script]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout);
-    let mut lines = s.lines();
-    let app = lines.next().unwrap_or("").trim().to_string();
-    let bundle_id = lines.next().unwrap_or("").trim().to_string();
-    let title = lines.next().unwrap_or("").trim().to_string();
-    if app.is_empty() && bundle_id.is_empty() {
-        return None;
-    }
-    let identity = if bundle_id.is_empty() {
-        app
-    } else {
-        format!("{app} ({bundle_id})")
-    };
-    Some((identity, title))
-}
-
-/// Cheap frontmost-application identity check (name + CFBundleIdentifier, zero AXUIElement calls).
+/// Cheap frontmost-application identity check via native `NSWorkspace` (zero `osascript`,
+/// zero Automation prompts, zero AX calls on non-matching apps).
 pub fn foreground_agent(policy: &PrivacyPolicy) -> Option<String> {
-    let (app_identity, window_title) = frontmost_app_and_title()?;
-    policy.match_allowed_agent(&app_identity, &window_title)
+    let (app_identity, pid) = frontmost_app_identity_and_pid()?;
+    if let Some(agent_id) = policy.match_allowed_agent(&app_identity, "") {
+        return Some(agent_id);
+    }
+    if policy.include_terminals && crate::platform::is_terminal_app_name(&app_identity) {
+        let title = frontmost_window_title_ax(pid);
+        return policy.match_allowed_agent(&app_identity, &title);
+    }
+    None
 }
 
 fn copy_focused_element() -> Option<AXUIElementRef> {
@@ -307,9 +437,17 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
     if !unsafe { AXIsProcessTrusted() } {
         return None;
     }
-    // Allowlist check happens BEFORE reading AXUIElement text.
-    let (app_name, window_title) = frontmost_app_and_title()?;
-    let agent_id = policy.match_allowed_agent(&app_name, &window_title)?;
+    // Native NSWorkspace allowlist check BEFORE touching AXUIElement.
+    let (app_name, pid) = frontmost_app_identity_and_pid()?;
+    let (agent_id, window_title) = if let Some(id) = policy.match_allowed_agent(&app_name, "") {
+        (id, frontmost_window_title_ax(pid))
+    } else if policy.include_terminals && crate::platform::is_terminal_app_name(&app_name) {
+        let title = frontmost_window_title_ax(pid);
+        let id = policy.match_allowed_agent(&app_name, &title)?;
+        (id, title)
+    } else {
+        return None;
+    };
 
     let focused = copy_focused_element()?;
     if is_secure_field(focused) {
@@ -360,8 +498,15 @@ pub fn read_range_bounds(
     char_start: usize,
     char_end: usize,
 ) -> Option<ScreenRect> {
-    let (app_name, window_title) = frontmost_app_and_title()?;
-    let agent_id = policy.match_allowed_agent(&app_name, &window_title)?;
+    let (app_name, pid) = frontmost_app_identity_and_pid()?;
+    let agent_id = policy.match_allowed_agent(&app_name, "").or_else(|| {
+        if policy.include_terminals && crate::platform::is_terminal_app_name(&app_name) {
+            let title = frontmost_window_title_ax(pid);
+            policy.match_allowed_agent(&app_name, &title)
+        } else {
+            None
+        }
+    })?;
     if agent_id != target.agent_id || app_name != target.app_name {
         return None;
     }
@@ -388,22 +533,64 @@ impl Drop for ClipboardRestoreGuard {
     }
 }
 
+/// Native AppKit `NSPasteboard.generalPasteboard.types` check (zero `osascript`).
 fn clipboard_has_non_text() -> bool {
-    let Ok(out) = Command::new("osascript")
-        .args(["-e", "clipboard info"])
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
+    let _pool = AutoreleasePool::new();
+    unsafe {
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        if pb_cls.is_null() {
+            return false;
+        }
+        let pb = msg_send_0_id(pb_cls, sel_registerName(c"generalPasteboard".as_ptr()));
+        if pb.is_null() {
+            return false;
+        }
+        let types = msg_send_0_id(pb, sel_registerName(c"types".as_ptr()));
+        if types.is_null() {
+            return false;
+        }
+        let count = msg_send_0_usize(types, sel_registerName(c"count".as_ptr()));
+        let obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
+        for i in 0..count {
+            let item = msg_send_1_usize_id(types, obj_at, i);
+            if let Some(uti) = nsstring_to_string(item) {
+                let u = uti.to_ascii_lowercase();
+                if u.contains("public.png")
+                    || u.contains("public.tiff")
+                    || u.contains("public.jpeg")
+                    || u.contains("public.file-url")
+                    || u.contains("nsfilenamespboardtype")
+                {
+                    return true;
+                }
+            }
+        }
     }
-    let info = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    info.contains("pngf")
-        || info.contains("tiff")
-        || info.contains("jpeg")
-        || info.contains("furl")
-        || info.contains("alias")
+    false
+}
+
+/// Post a native `CGEvent` Cmd+<key> chord (zero `osascript`, zero Automation permission).
+fn post_cmd_key(virtual_key: u16) -> bool {
+    unsafe {
+        let down = CGEventCreateKeyboardEvent(std::ptr::null(), virtual_key, true);
+        let up = CGEventCreateKeyboardEvent(std::ptr::null(), virtual_key, false);
+        if down.is_null() || up.is_null() {
+            if !down.is_null() {
+                CFRelease(down.cast());
+            }
+            if !up.is_null() {
+                CFRelease(up.cast());
+            }
+            return false;
+        }
+        CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
+        CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
+        CGEventPost(K_CG_HID_EVENT_TAP, down);
+        CGEventPost(K_CG_HID_EVENT_TAP, up);
+        CFRelease(down.cast());
+        CFRelease(up.cast());
+    }
+    true
 }
 
 fn read_focused_ax_text() -> Option<String> {
@@ -418,7 +605,7 @@ fn read_focused_ax_text() -> Option<String> {
 }
 
 pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
-    let app_name = frontmost_app_and_title()
+    let app_name = frontmost_app_identity_and_pid()
         .map(|(a, _)| a)
         .unwrap_or_default();
 
@@ -461,17 +648,13 @@ pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
 
     let _restore = ClipboardRestoreGuard(read_clipboard_text());
     write_clipboard_text(new_text)?;
-    let paste_script = r#"tell application "System Events"
-        keystroke "a" using command down
-        delay 0.02
-        keystroke "v" using command down
-    end tell"#;
-    let pasted = Command::new("osascript")
-        .args(["-e", paste_script])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !pasted {
-        return Err("AXValue replacement failed and osascript paste fallback failed.".to_string());
+
+    if !post_cmd_key(K_VK_ANSI_A) {
+        return Err("AXValue replacement failed and CGEvent Cmd+A failed.".to_string());
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    if !post_cmd_key(K_VK_ANSI_V) {
+        return Err("AXValue replacement failed and CGEvent Cmd+V failed.".to_string());
     }
 
     for _ in 0..5 {

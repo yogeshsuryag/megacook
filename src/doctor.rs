@@ -168,12 +168,45 @@ fn check_display_session() -> DoctorCheck {
                 detail: "Wayland (Hyprland) — Rune uses zwlr_layer_shell_v1 for click-through overlays".to_string(),
                 fix: Some("Optional Hyprland blur rule: layerrule = blur, megacook".to_string()),
             }
-        } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        } else if std::env::var_os("SWAYSOCK").is_some() {
             DoctorCheck {
                 name: "Display / Overlay".to_string(),
                 state: CheckState::Ok,
-                detail: "Wayland session — Rune uses zwlr_layer_shell_v1 when supported by compositor".to_string(),
+                detail: "Wayland (Sway) — swaymsg active-window detection + zwlr_layer_shell_v1".to_string(),
                 fix: None,
+            }
+        } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+            let desktop_l = desktop.to_lowercase();
+            if desktop_l.contains("kde") || desktop_l.contains("plasma") {
+                let has_kdotool = std::process::Command::new("kdotool")
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                DoctorCheck {
+                    name: "Display / Overlay".to_string(),
+                    state: if has_kdotool { CheckState::Ok } else { CheckState::Warn },
+                    detail: if has_kdotool {
+                        "Wayland (KDE Plasma) — kdotool active-window detection + AT-SPI2".to_string()
+                    } else {
+                        "Wayland (KDE Plasma) — using AT-SPI2 active-frame fallback (install kdotool for faster window detection)".to_string()
+                    },
+                    fix: if has_kdotool {
+                        None
+                    } else {
+                        Some("Optional: install kdotool for native KDE Wayland active-window queries; CLI agents work via shims regardless.".to_string())
+                    },
+                }
+            } else {
+                DoctorCheck {
+                    name: "Display / Overlay".to_string(),
+                    state: CheckState::Warn,
+                    detail: format!(
+                        "Wayland ({}) — compositor does not expose active window directly; using AT-SPI2 active-frame fallback",
+                        if desktop.is_empty() { "generic" } else { desktop.as_str() }
+                    ),
+                    fix: Some("On GNOME Wayland, ensure accessibility is enabled (gsettings set org.gnome.desktop.interface toolkit-accessibility true) and launch Electron editors with --force-renderer-accessibility; CLI agents work natively via shims.".to_string()),
+                }
             }
         } else if std::env::var_os("DISPLAY").is_some() {
             DoctorCheck {

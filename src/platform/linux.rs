@@ -24,6 +24,7 @@ const ATSPI_EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 const ATSPI_COMPONENT: &str = "org.a11y.atspi.Component";
 const ATSPI_COLLECTION: &str = "org.a11y.atspi.Collection";
 const ROLE_PASSWORD_TEXT: u32 = 39;
+const STATE_ACTIVE: u32 = 1;
 const STATE_EDITABLE: u32 = 8;
 const STATE_FOCUSED: u32 = 11;
 const MAX_WALK_DEPTH: usize = 24;
@@ -115,7 +116,30 @@ fn detect_active_window() -> Option<ActiveWindowInfo> {
         return Some(info);
     }
 
-    // 3. X11 fallback via xdotool (try _NET_ACTIVE_WINDOW first, then XGetInputFocus)
+    // 3. KDE Plasma Wayland via kdotool (when installed)
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && let Ok(out) = Command::new("kdotool")
+            .args(["getactivewindow", "getwindowclassname"])
+            .output()
+        && out.status.success()
+    {
+        let app = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let title = Command::new("kdotool")
+            .args(["getactivewindow", "getwindowname"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if !app.is_empty() || !title.is_empty() {
+            return Some(ActiveWindowInfo {
+                app_name: app,
+                window_title: title,
+            });
+        }
+    }
+
+    // 4. X11 fallback via xdotool (try _NET_ACTIVE_WINDOW first, then XGetInputFocus)
     if std::env::var_os("DISPLAY").is_some() {
         for focus_cmd in ["getactivewindow", "getwindowfocus"] {
             if let Ok(out) = Command::new("xdotool")
@@ -142,6 +166,52 @@ fn detect_active_window() -> Option<ActiveWindowInfo> {
         }
     }
 
+    // 5. GNOME / KDE / generic Wayland fallback: shallow depth-1 AT-SPI2 active-frame check
+    // (only inspects top-level windows for STATE_ACTIVE; never walks deep DOM trees).
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && let Some(info) = detect_active_window_atspi()
+    {
+        return Some(info);
+    }
+
+    None
+}
+
+fn detect_active_window_atspi() -> Option<ActiveWindowInfo> {
+    let conn = connect_atspi()?;
+    let root = Proxy::new(&conn, ATSPI_REGISTRY, ATSPI_ROOT, ATSPI_ACCESSIBLE).ok()?;
+    let apps: Vec<(String, OwnedObjectPath)> = root.call("GetChildren", &()).ok()?;
+    for (app_bus, app_path) in apps {
+        let Ok(app_proxy) = Proxy::new(&conn, app_bus.as_str(), app_path.as_str(), ATSPI_ACCESSIBLE)
+        else {
+            continue;
+        };
+        let app_name: String = app_proxy.get_property("Name").unwrap_or_default();
+        if app_name.is_empty() || app_name.eq_ignore_ascii_case("megacook") {
+            continue;
+        }
+        let Ok(frames) = app_proxy.call::<_, _, Vec<(String, OwnedObjectPath)>>("GetChildren", &())
+        else {
+            continue;
+        };
+        for (frame_bus, frame_path) in frames.into_iter().take(16) {
+            let Ok(fp) =
+                Proxy::new(&conn, frame_bus.as_str(), frame_path.as_str(), ATSPI_ACCESSIBLE)
+            else {
+                continue;
+            };
+            let Ok(states) = fp.call::<_, _, Vec<u32>>("GetState", &()) else {
+                continue;
+            };
+            if has_state(&states, STATE_ACTIVE) {
+                let window_title: String = fp.get_property("Name").unwrap_or_default();
+                return Some(ActiveWindowInfo {
+                    app_name,
+                    window_title,
+                });
+            }
+        }
+    }
     None
 }
 
