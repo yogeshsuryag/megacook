@@ -145,9 +145,9 @@ if [[ "$INSTALL_SHIMS" -eq 1 ]]; then
     echo ""
     echo "To activate CLI shims ahead of real agent binaries, prepend the shims dir to PATH:"
     echo "  # bash (~/.bashrc) or zsh (~/.zshrc):"
-    echo "  export PATH="$SHIMS_DIR:$PATH""
+    echo "  export PATH=\"$SHIMS_DIR:\$PATH\""
     echo "  # fish (~/.config/fish/config.fish):"
-    echo "  fish_add_path -p "$SHIMS_DIR""
+    echo "  fish_add_path -p \"$SHIMS_DIR\""
   fi
 fi
 
