@@ -115,27 +115,47 @@ pub fn toggle_switch<S: 'static>(
     track
 }
 
-/// Subtle brand circle mark (`=` glyph) matching the Raycast launcher footer.
+/// megacook brand mark: dark maroon circle with coral-red character, white eyes, and white chef's hat.
 pub fn brand_mark() -> El {
     el().w(tokens::BRAND_MARK_SIZE)
         .h(tokens::BRAND_MARK_SIZE)
         .radius(tokens::RADIUS_PILL)
-        .fill(tokens::SURFACE_ICON_CHIP)
-        .border(tokens::BORDER_HAIRLINE, tokens::BORDER_KEYCAP)
+        .fill(tokens::BRAND_TILE_BG)
+        .border(tokens::BORDER_HAIRLINE, tokens::BRAND_TILE_BORDER)
         .center()
         .child(
             col()
-                .gap(tokens::SPACE_2)
                 .center()
+                .gap(tokens::BRAND_HAT_GAP)
                 .child(
-                    el().w(tokens::SPACE_8)
-                        .h(tokens::BORDER_HAIRLINE)
-                        .fill(tokens::TEXT_SECONDARY),
+                    el().w(tokens::BRAND_HAT_W)
+                        .h(tokens::BRAND_HAT_H)
+                        .radius(tokens::BRAND_HAT_RADIUS)
+                        .fill(tokens::BRAND_WHITE),
                 )
                 .child(
-                    el().w(tokens::SPACE_8)
-                        .h(tokens::BORDER_HAIRLINE)
-                        .fill(tokens::TEXT_SECONDARY),
+                    el().w(tokens::BRAND_BODY_SIZE)
+                        .h(tokens::BRAND_BODY_SIZE)
+                        .radius(tokens::BRAND_BODY_RADIUS)
+                        .fill(tokens::BRAND_BODY_CORAL)
+                        .center()
+                        .child(
+                            row()
+                                .gap(tokens::BRAND_EYE_GAP)
+                                .pl(tokens::SPACE_2)
+                                .child(
+                                    el().w(tokens::BRAND_EYE_W)
+                                        .h(tokens::BRAND_EYE_H)
+                                        .radius(tokens::BRAND_EYE_RADIUS)
+                                        .fill(tokens::BRAND_WHITE),
+                                )
+                                .child(
+                                    el().w(tokens::BRAND_EYE_W)
+                                        .h(tokens::BRAND_EYE_H)
+                                        .radius(tokens::BRAND_EYE_RADIUS)
+                                        .fill(tokens::BRAND_WHITE),
+                                ),
+                        ),
                 ),
         )
 }

@@ -3,7 +3,7 @@
 //! grouped 12pt cards with hairline dividers, plain-language descriptions, and real
 //! persisted controls.
 
-use super::components::{hairline_h, hairline_v, keycap_chord, toggle_switch};
+use super::components::{brand_mark, hairline_h, hairline_v, keycap_chord, toggle_switch};
 use super::{AppState, MainView, SettingsSection, tokens};
 use crate::config::KNOWN_AGENTS;
 use rune::el::{col, el, row, text};
@@ -45,10 +45,14 @@ fn view_sidebar(s: &AppState) -> El {
         .fill(tokens::SURFACE_SIDEBAR)
         .border(tokens::BORDER_HAIRLINE, tokens::BORDER_SUBTLE)
         .child(
-            el().w_full()
+            row()
+                .w_full()
                 .px(tokens::SPACE_10)
                 .pt(tokens::SPACE_8)
                 .pb(tokens::SPACE_12)
+                .gap(tokens::SPACE_8)
+                .center_y()
+                .child(brand_mark())
                 .child(
                     text("megacook")
                         .font(tokens::FONT_SIDEBAR_BRAND)
