@@ -218,20 +218,6 @@ pub const LAUNCHER_LIST_W: f32 = 348.0;
 pub const LAUNCHER_ROW_H: f32 = 38.0;
 pub const PILL_H: f32 = 34.0;
 pub const BRAND_MARK_SIZE: f32 = 20.0;
-pub const BRAND_TILE_BG: Color = rgba(0x4A, 0x04, 0x11, 1.0);
-pub const BRAND_TILE_BORDER: Color = rgba(0xFF, 0x8F, 0xA0, 0.20);
-pub const BRAND_BODY_CORAL: Color = rgba(0xFF, 0x38, 0x58, 1.0);
-pub const BRAND_WHITE: Color = rgba(0xFF, 0xFF, 0xFF, 1.0);
-pub const BRAND_HAT_W: f32 = 8.0;
-pub const BRAND_HAT_H: f32 = 3.5;
-pub const BRAND_HAT_RADIUS: f32 = 2.0;
-pub const BRAND_HAT_GAP: f32 = 0.5;
-pub const BRAND_BODY_SIZE: f32 = 9.5;
-pub const BRAND_BODY_RADIUS: f32 = 2.5;
-pub const BRAND_EYE_W: f32 = 1.5;
-pub const BRAND_EYE_H: f32 = 3.8;
-pub const BRAND_EYE_RADIUS: f32 = 1.0;
-pub const BRAND_EYE_GAP: f32 = 1.5;
 
 /// Settings window (04-settings.png)
 pub const SETTINGS_W: f32 = 860.0;

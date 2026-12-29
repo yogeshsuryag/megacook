@@ -1,7 +1,7 @@
 //! Shared Raycast/Cotypist primitives built strictly from `tokens`.
 
 use super::tokens;
-use rune::el::{col, el, row, text};
+use rune::el::{el, row, text};
 use rune::El;
 
 /// Standard Raycast keycap (21pt height, 5pt radius).
@@ -115,47 +115,15 @@ pub fn toggle_switch<S: 'static>(
     track
 }
 
-/// megacook brand mark: dark maroon circle with coral-red character, white eyes, and white chef's hat.
+/// megacook brand mark: renders the actual embedded 64x64 logo asset via Rune `Pixels`.
 pub fn brand_mark() -> El {
+    static LOGO: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
+    let px = LOGO.get_or_init(|| {
+        const RGBA: &[u8] = include_bytes!("../../assets/icons/brand-64.rgba");
+        rune::Pixels::from_rgba(64, 64, RGBA.to_vec())
+    });
     el().w(tokens::BRAND_MARK_SIZE)
         .h(tokens::BRAND_MARK_SIZE)
         .radius(tokens::RADIUS_PILL)
-        .fill(tokens::BRAND_TILE_BG)
-        .border(tokens::BORDER_HAIRLINE, tokens::BRAND_TILE_BORDER)
-        .center()
-        .child(
-            col()
-                .center()
-                .gap(tokens::BRAND_HAT_GAP)
-                .child(
-                    el().w(tokens::BRAND_HAT_W)
-                        .h(tokens::BRAND_HAT_H)
-                        .radius(tokens::BRAND_HAT_RADIUS)
-                        .fill(tokens::BRAND_WHITE),
-                )
-                .child(
-                    el().w(tokens::BRAND_BODY_SIZE)
-                        .h(tokens::BRAND_BODY_SIZE)
-                        .radius(tokens::BRAND_BODY_RADIUS)
-                        .fill(tokens::BRAND_BODY_CORAL)
-                        .center()
-                        .child(
-                            row()
-                                .gap(tokens::BRAND_EYE_GAP)
-                                .pl(tokens::SPACE_2)
-                                .child(
-                                    el().w(tokens::BRAND_EYE_W)
-                                        .h(tokens::BRAND_EYE_H)
-                                        .radius(tokens::BRAND_EYE_RADIUS)
-                                        .fill(tokens::BRAND_WHITE),
-                                )
-                                .child(
-                                    el().w(tokens::BRAND_EYE_W)
-                                        .h(tokens::BRAND_EYE_H)
-                                        .radius(tokens::BRAND_EYE_RADIUS)
-                                        .fill(tokens::BRAND_WHITE),
-                                ),
-                        ),
-                ),
-        )
+        .pixels(px)
 }
