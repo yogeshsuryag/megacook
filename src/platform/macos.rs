@@ -1,6 +1,7 @@
 //! macOS Accessibility (AXUIElement) live draft reader & in-place text replacement.
 //! Requires macOS Accessibility permission (System Settings -> Privacy & Security -> Accessibility).
-//! Refuses AXSecureTextField (password inputs).
+//! Allowlist is checked BEFORE reading any AX text, and both AXRole and AXSubrole are checked
+//! to refuse AXSecureTextField (password inputs).
 
 use super::{FocusedDraft, PrivacyPolicy};
 use std::ffi::c_void;
@@ -97,24 +98,40 @@ fn copy_ax_string(el: AXUIElementRef, attr: &str) -> Option<String> {
     out
 }
 
-fn frontmost_app_name() -> Option<String> {
-    let out = Command::new("osascript")
-        .args(["-e", "tell application \"System Events\" to get name of first application process whose frontmost is true"])
-        .output()
-        .ok()?;
+fn is_secure_field(el: AXUIElementRef) -> bool {
+    let role = copy_ax_string(el, "AXRole").unwrap_or_default();
+    let subrole = copy_ax_string(el, "AXSubrole").unwrap_or_default();
+    role == "AXSecureTextField" || subrole == "AXSecureTextField"
+}
+
+fn frontmost_app_and_title() -> Option<(String, String)> {
+    let script = r#"tell application "System Events"
+        set p to first application process whose frontmost is true
+        set appName to name of p
+        set winTitle to ""
+        try
+            set winTitle to name of front window of p
+        end try
+        return appName & linefeed & winTitle
+    end tell"#;
+    let out = Command::new("osascript").args(["-e", script]).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut lines = s.lines();
+    let app = lines.next().unwrap_or("").trim().to_string();
+    let title = lines.next().unwrap_or("").trim().to_string();
+    (!app.is_empty()).then_some((app, title))
 }
 
 pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
     if !unsafe { AXIsProcessTrusted() } {
         return None;
     }
-    let app_name = frontmost_app_name()?;
-    let agent_id = policy.match_allowed_agent(&app_name, "")?;
+    // Allowlist check happens BEFORE reading AXUIElement text.
+    let (app_name, window_title) = frontmost_app_and_title()?;
+    let agent_id = policy.match_allowed_agent(&app_name, &window_title)?;
 
     let sys = unsafe { AXUIElementCreateSystemWide() };
     if sys.is_null() {
@@ -131,10 +148,9 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
         return None;
     }
 
-    let role = copy_ax_string(focused, "AXRole").unwrap_or_default();
-    if role == "AXSecureTextField" {
+    if is_secure_field(focused) {
         unsafe { CFRelease(focused) };
-        return None; // Privacy boundary: never read password fields.
+        return None;
     }
 
     let text = copy_ax_string(focused, "AXValue");
@@ -143,7 +159,7 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
     Some(FocusedDraft {
         app_name,
         agent_id,
-        window_title: String::new(),
+        window_title,
         text: text?,
         anchor: None,
         can_replace_in_place: true,
@@ -162,22 +178,20 @@ pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
                 CFRelease(sys);
             }
             if err == K_AX_ERROR_SUCCESS && !focused.is_null() {
-                let role = copy_ax_string(focused, "AXRole").unwrap_or_default();
-                if role != "AXSecureTextField" {
-                    let val_key = cf_str("AXValue");
-                    let val_str = cf_str(new_text);
-                    let set_err = unsafe { AXUIElementSetAttributeValue(focused, val_key, val_str) };
-                    unsafe {
-                        CFRelease(val_key);
-                        CFRelease(val_str);
-                        CFRelease(focused);
-                    }
-                    if set_err == K_AX_ERROR_SUCCESS {
-                        return Ok(());
-                    }
-                } else {
+                if is_secure_field(focused) {
                     unsafe { CFRelease(focused) };
                     return Err("Refused password field".to_string());
+                }
+                let val_key = cf_str("AXValue");
+                let val_str = cf_str(new_text);
+                let set_err = unsafe { AXUIElementSetAttributeValue(focused, val_key, val_str) };
+                unsafe {
+                    CFRelease(val_key);
+                    CFRelease(val_str);
+                    CFRelease(focused);
+                }
+                if set_err == K_AX_ERROR_SUCCESS {
+                    return Ok(());
                 }
             }
         }

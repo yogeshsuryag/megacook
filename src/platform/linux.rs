@@ -1,5 +1,6 @@
 //! Linux accessibility & active-window integration (Wayland/Hyprland/Sway + X11).
-//! - Active window detection: Hyprland (`hyprctl activewindow -j`), Sway, or X11 (`xdotool`).
+//! - Active window detection: Hyprland (`hyprctl activewindow -j`), Sway (`swaymsg -t get_tree`), or X11 (`xdotool`).
+//! - Allowlist checked BEFORE connecting to AT-SPI2 or reading any text.
 //! - Live draft reading & in-place replacement: AT-SPI2 over D-Bus (`zbus`), refusing password fields.
 //! - Clipboard/paste fallback: `wl-copy`/`wl-paste`/`wtype` on Wayland, `xclip`/`xdotool` on X11.
 
@@ -24,8 +25,40 @@ struct ActiveWindowInfo {
     window_title: String,
 }
 
+fn find_sway_focused(node: &Value) -> Option<ActiveWindowInfo> {
+    if node.get("focused").and_then(Value::as_bool) == Some(true) {
+        let app = node
+            .get("app_id")
+            .and_then(Value::as_str)
+            .or_else(|| node.pointer("/window_properties/class").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let title = node
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !app.is_empty() || !title.is_empty() {
+            return Some(ActiveWindowInfo {
+                app_name: app,
+                window_title: title,
+            });
+        }
+    }
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(children) = node.get(key).and_then(Value::as_array) {
+            for child in children {
+                if let Some(found) = find_sway_focused(child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn detect_active_window() -> Option<ActiveWindowInfo> {
-    // 1. Hyprland (Omarchy Linux default!)
+    // 1. Hyprland (Omarchy Linux default)
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
         && let Ok(out) = Command::new("hyprctl")
             .args(["activewindow", "-j"])
@@ -52,7 +85,19 @@ fn detect_active_window() -> Option<ActiveWindowInfo> {
         }
     }
 
-    // 2. X11 fallback via xdotool
+    // 2. Sway
+    if std::env::var_os("SWAYSOCK").is_some()
+        && let Ok(out) = Command::new("swaymsg")
+            .args(["-t", "get_tree"])
+            .output()
+        && out.status.success()
+        && let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)
+        && let Some(info) = find_sway_focused(&v)
+    {
+        return Some(info);
+    }
+
+    // 3. X11 fallback via xdotool
     if std::env::var_os("DISPLAY").is_some()
         && let Ok(out) = Command::new("xdotool")
             .args(["getactivewindow", "getwindowname"])
@@ -89,13 +134,7 @@ fn connect_atspi() -> Option<Connection> {
             .ok();
     }
     let session = Connection::session().ok()?;
-    let bus_proxy = Proxy::new(
-        &session,
-        "org.a11y.Bus",
-        "/org/a11y/bus",
-        "org.a11y.Bus",
-    )
-    .ok()?;
+    let bus_proxy = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus").ok()?;
     let addr: String = bus_proxy.call("GetAddress", &()).ok()?;
     zbus::blocking::connection::Builder::address(addr.as_str())
         .ok()?
@@ -145,17 +184,22 @@ fn walk_for_focused(
 fn has_state(bitmask: &[u32], state: u32) -> bool {
     let word = (state / 32) as usize;
     let bit = state % 32;
-    bitmask
-        .get(word)
-        .is_some_and(|w| (w & (1u32 << bit)) != 0)
+    bitmask.get(word).is_some_and(|w| (w & (1u32 << bit)) != 0)
 }
 
 pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
+    // Allowlist check happens BEFORE touching AT-SPI2.
     let win = detect_active_window()?;
     let agent_id = policy.match_allowed_agent(&win.app_name, &win.window_title)?;
 
     let conn = connect_atspi()?;
     let (bus_name, path) = find_focused_accessible(&conn)?;
+    let acc_proxy = Proxy::new(&conn, bus_name.as_str(), path.as_str(), ATSPI_ACCESSIBLE).ok()?;
+    let ifaces: Vec<String> = acc_proxy.call("GetInterfaces", &()).unwrap_or_default();
+    if !ifaces.iter().any(|i| i == ATSPI_TEXT) {
+        return None;
+    }
+
     let text_proxy = Proxy::new(&conn, bus_name.as_str(), path.as_str(), ATSPI_TEXT).ok()?;
     let text: String = text_proxy.call("GetText", &(0i32, -1i32)).ok()?;
 
@@ -169,7 +213,7 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
             height: h as f32,
         });
 
-    let can_replace = Proxy::new(&conn, bus_name.as_str(), path.as_str(), ATSPI_EDITABLE_TEXT).is_ok();
+    let can_replace = ifaces.iter().any(|i| i == ATSPI_EDITABLE_TEXT);
 
     Some(FocusedDraft {
         app_name: win.app_name,
@@ -185,7 +229,9 @@ pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
     if let Some(conn) = connect_atspi()
         && let Some((bus_name, path)) = find_focused_accessible(&conn)
         && let Ok(edit) = Proxy::new(&conn, bus_name.as_str(), path.as_str(), ATSPI_EDITABLE_TEXT)
-        && edit.call::<_, _, bool>("SetTextContents", &(new_text,)).unwrap_or(false)
+        && edit
+            .call::<_, _, bool>("SetTextContents", &(new_text,))
+            .unwrap_or(false)
     {
         return Ok(());
     }
@@ -194,7 +240,9 @@ pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
     write_clipboard_text(new_text)?;
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         let status = Command::new("wtype")
-            .args(["-M", "ctrl", "-k", "a", "-m", "ctrl", "-M", "ctrl", "-k", "v", "-m", "ctrl"])
+            .args([
+                "-M", "ctrl", "-k", "a", "-m", "ctrl", "-M", "ctrl", "-k", "v", "-m", "ctrl",
+            ])
             .status();
         if status.is_ok_and(|s| s.success()) {
             return Ok(());

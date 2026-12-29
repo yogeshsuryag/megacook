@@ -1,121 +1,95 @@
 # megacook
 
-Native, context-aware prompt precision assistant and non-focus-stealing floating overlay for coding agents — built in Rust with Anomaly's [Rune](https://github.com/anomalyco/rune) UI framework.
+Native, context-aware prompt precision assistant and floating overlay for coding agents — built in Rust on [Rune](https://github.com/anomalyco/rune).
 
-- **Defaults to Lauren Tan (@poteto)'s 43 agent terms** (16 Engineering + 27 Game Design) and grows as you choose to add novel AI-suggested terms to your personal vocabulary.
-- **Knows both your active chat context and the draft you're typing**, then surfaces Grammarly-like suggestions in a floating overlay without stealing focus.
-- **Applies accepted suggestions in place** with one keystroke (`Tab` / `Accept`), or via the native Composer fallback for terminal CLIs.
-- **Uses your existing coding-agent quota** (Codex, Grok Build, OpenCode, Cursor, Antigravity/agy) with debouncing, stale-request cancellation, LRU caching, rate limiting, and isolated read-only execution — plus an instant zero-latency offline matcher.
-- **Strict privacy boundaries**: observes only explicitly allowlisted coding-agent apps, never reads password fields, logs zero keystrokes, sends zero telemetry, keeps drafts strictly in RAM, and is one click to pause.
+`megacook` reads the active coding-agent chat context and the prompt you are typing, surfaces sharper technical terminology in a compact non-focus-stealing overlay, defaults to Lauren Tan (@poteto)'s 43 prompt engineering & game-design terms, and lets you add AI-suggested terms to your personal vocabulary.
 
 ---
 
-## Quick Start
+## Features
 
-### Prerequisites
+- **Shared-state native desktop app + auto-hiding floating overlay**: One shared `AppState` drives both the main Vocabulary/Agents/Composer window and the floating overlay via Rune's `open_shared_window`. The overlay stays hidden until an allowlisted coding agent is focused and has at least one non-dismissed suggestion.
+- **Two-pass suggestion engine**:
+  - **Offline instant pass**: Zero-latency local matcher over your vocabulary (starts with poteto's 43 terms).
+  - **Debounced AI pass**: Runs on typing pauses in a background thread with stale cancellation, LRU caching, rate limiting, and a one-click **AI On / Off** toggle, using your installed coding agent CLI's existing quota and the active chat context.
+- **Strict privacy & verified in-place Accept**:
+  - Checks the app allowlist **before** connecting to OS accessibility APIs or reading any text.
+  - Refuses password / secure text fields on every OS (AT-SPI2 `ROLE_PASSWORD_TEXT`, macOS `AXSecureTextField` role/subrole, Windows `CurrentIsPassword()`).
+  - Atomic pause flag stops background observation immediately and hides the overlay.
+  - **Verified Accept** re-checks that the exact same allowlisted app/field is still focused and still holds the expected draft before writing — never writes into an arbitrary window.
+  - Persistent dismissals stay dismissed across subsequent keystrokes for the current draft/session.
+- **Native Composer & Vocabulary Manager**:
+  - Real editable text field in the **Composer** tab (accepting updates the Composer draft directly without touching other apps).
+  - Live search and inline **Add / Edit / Delete** in the **Vocabulary** tab.
+- **Modifier global shortcuts + Hyprland / Wayland CLI commands**:
+  - Dynamically registers `Ctrl+Alt+Enter` (Accept), `Ctrl+Alt+Backspace` (Dismiss), and `Ctrl+Alt+A` (+Vocab) — or `Cmd+Alt+...` on macOS — **only while the overlay is visible**, and unregisters them as soon as it hides.
+  - Exposes `megacook accept`, `megacook dismiss`, `megacook add-top`, and `megacook toggle-pause` over local IPC for Hyprland / Sway keybinds.
 
-- **Rust 1.99+** (edition 2024; tested with `rustc 1.101.0` via [rustup](https://rustup.rs)).
-- **Linux (Omarchy / Arch / Wayland / X11)**:
-  - Wayland/X11 & Vulkan/OpenGL headers (`wayland`, `libxkbcommon`, `libx11`, `vulkan-icd-loader`, `fontconfig`, `freetype2`).
-  - Optional for clipboard/paste fallback: `wl-clipboard` + `wtype` (Wayland/Hyprland) or `xclip` + `xdotool` (X11).
-  - For live draft reading: AT-SPI2 accessibility bus enabled (`at-spi2-core`).
-- **Windows**:
-  - MSVC Build Tools (Visual Studio 2022+ C++ workload). Uses native Windows UI Automation (`IUIAutomation`) — no extra permissions required.
-- **macOS**:
-  - Xcode Command Line Tools (`xcode-select --install`).
-  - Grant Accessibility permission in **System Settings -> Privacy & Security -> Accessibility** for `megacook`.
+---
 
-### Build & Run
+## Build & Run
+
+Requires a recent Rust toolchain (Rune currently targets nightly / rustc >= 1.99).
 
 ```bash
-# Build release binary
+cd megacook
 cargo build --release
 
-# Launch the native Vocabulary & Settings window + non-focus-stealing floating overlay
+# Launch main window + shared auto-hiding floating overlay
 ./target/release/megacook
 
-# Launch only the floating overlay
+# Launch floating overlay only
 ./target/release/megacook overlay
 
-# Open the native Composer prefilled from clipboard (ideal for terminal CLIs)
+# Launch native Composer prefilled from clipboard (ideal for terminal CLIs)
 ./target/release/megacook composer
-```
 
-### Auto-Detect & Install Agent Hooks + Portable Skill
+# CLI analysis (offline, or --ai to use installed agent CLI quota)
+./target/release/megacook analyze "Don't guess why it's slow, fix these confusing flags"
+./target/release/megacook analyze --ai --agent cursor "Add realistic bounced lighting"
 
-```bash
-# Check auto-detected agents, available AI quota CLIs, and hook/skill status
-./target/release/megacook status
-
-# Preview hook & SKILL.md installation without touching disk
+# Preview & install fail-open hooks + portable SKILL.md
 ./target/release/megacook install --agent all --dry-run
-
-# Install fail-open hooks and portable SKILL.md for all supported agents
 ./target/release/megacook install --agent all
 
-# Uninstall cleanly (preserves your other hooks)
-./target/release/megacook uninstall --agent all
+# Check detected agents, hooks, skills, and active chat context
+./target/release/megacook status
 ```
 
-### CLI Prompt Analysis & Vocabulary Management
+### Hyprland / Omarchy Linux Keybinds
 
-```bash
-# Instant offline analysis
-./target/release/megacook analyze "Don't guess why it's slow, clean up these confusing flags."
+On Wayland/Hyprland, add these binds to `~/.config/hypr/bindings.conf` (or `hyprland.conf`) for instant keyboard control without relying on the XDG GlobalShortcuts portal:
 
-# Context-aware AI analysis using your installed coding agent's quota
-./target/release/megacook analyze --ai --agent cursor "Add realistic bounced lighting to the preview"
-
-# Manage your personal vocabulary (~/.config/megacook/vocab.json)
-./target/release/megacook vocab list
-./target/release/megacook vocab add "global illumination" "Indirect light bouncing between surfaces." --replaces "realistic bounced lighting"
-./target/release/megacook vocab remove "global illumination"
-./target/release/megacook vocab reset
+```ini
+bind = CTRL ALT, Return, exec, megacook accept
+bind = CTRL ALT, BackSpace, exec, megacook dismiss
+bind = CTRL ALT, A, exec, megacook add-top
+bind = CTRL ALT, P, exec, megacook toggle-pause
 ```
 
-### Headless UI Verification (Rune)
-
-```bash
-cargo run -- --snap megacook-overlay.png --scene overlay --settle --size 540x470 --scale 2
-cargo run -- --snap megacook-vocab.png --scene vocab --settle --size 980x680 --scale 2
-```
+For live draft reading and in-place replacement on Linux, ensure AT-SPI2 is enabled for Electron/Chromium apps (`ACCESSIBILITY_ENABLED=1`) and `wl-clipboard` / `wtype` (Wayland) or `xclip` / `xdotool` (X11) are available for the clipboard fallback.
 
 ---
 
-## Required OS Permissions & Notes
+## Supported Coding Agents
 
-| OS | Live Draft Reading | In-Place Replacement | Floating Overlay (No Focus Steal) | Setup / Permission |
-| --- | --- | --- | --- | --- |
-| **Linux (Wayland / Hyprland — Omarchy)** | AT-SPI2 over D-Bus + `hyprctl activewindow -j` | AT-SPI2 `EditableText::SetTextContents`, fallback `wl-copy` + `wtype` | Rune native `wlr-layer-shell` / non-activating panel | Ensure `at-spi2-core` is running; Chromium/Electron apps may need `--force-renderer-accessibility` |
-| **Linux (X11)** | AT-SPI2 over D-Bus + `xdotool` | AT-SPI2 `EditableText`, fallback `xclip` + `xdotool` | Rune override-redirect overlay | Ensure `at-spi2-core` is running |
-| **Windows 10/11** | Windows UI Automation (`IUIAutomation` ValuePattern / TextPattern) | UIA `ValuePattern::SetValue`, fallback clipboard | Rune `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW` | No special permission prompt needed |
-| **macOS** | Accessibility API (`AXUIElement`) | `AXUIElementSetAttributeValue(AXValue)`, fallback `pbcopy` | Rune non-activating `NSPanel` | Enable in *System Settings -> Privacy & Security -> Accessibility* |
+| Agent | Hook / Plugin | Skill Path | Local Session Reader |
+| --- | --- | --- | --- |
+| **Codex** | `~/.codex/hooks.json` (`hooks.UserPromptSubmit`) | `~/.agents/skills/megacook/SKILL.md` | `~/.codex/sessions/**/rollout-*.jsonl`, `history.jsonl`, + hook `transcript_path` |
+| **Cursor** | `~/.cursor/hooks.json` (`version: 1`, `hooks.beforeSubmitPrompt`) | `~/.cursor/skills/megacook/SKILL.md` | `~/.cursor/projects/*/agent-transcripts/*.jsonl` + hook `transcript_path` |
+| **Grok Build** | `~/.grok/hooks/megacook.json` (`hooks.UserPromptSubmit`) | `~/.grok/skills/megacook/SKILL.md` | Hook `UserPromptSubmit` + `transcript_path` (internal session storage is opaque) |
+| **Antigravity (agy)** | `~/.gemini/config/hooks.json` (`megacook.PreInvocation`, prints `{}`) | `~/.agents/skills/megacook/SKILL.md` | Hook `PreInvocation` + `transcript_path` (internal session storage is opaque) |
+| **OpenCode** | `~/.config/opencode/plugins/megacook.js` (`chat.message`) | `~/.config/opencode/skills/megacook/SKILL.md` | `~/.local/share/opencode/opencode.db` (`session`/`message`/`part`) |
+| **T3 Code** | Inherits hooks from underlying agent | `~/.agents/skills/megacook/SKILL.md` | `~/.t3/userdata/statev2.sqlite` (`projection_threads`/`projection_thread_messages`) + Codex fallback |
 
-> **Terminal CLIs** (e.g. Codex CLI, Grok Build CLI, OpenCode TUI, `agy`): terminal emulators generally do not expose an editable accessibility text box for the in-progress prompt line. Bind a compositor/OS shortcut (e.g. in Hyprland: `bind = SUPER SHIFT, M, exec, megacook composer`) to open the native Composer prefilled from your clipboard/selection and copy/paste the improved prompt back.
-
----
-
-## Agent Compatibility Matrix
-
-| Agent | Chat Context Source | Hook / Plugin | Portable Skill | AI Quota CLI |
-| --- | --- | --- | --- | --- |
-| **OpenAI Codex** | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (+ `history.jsonl`) + Hook IPC | `~/.codex/hooks.json` (`UserPromptSubmit`, fail-open) | `~/.agents/skills/megacook/SKILL.md` | `codex exec --sandbox read-only --ephemeral` |
-| **Cursor** | `~/.cursor/projects/*/agent-transcripts/*.jsonl` + Hook IPC | `~/.cursor/hooks.json` (`beforeSubmitPrompt`, fail-open) | `~/.cursor/skills/megacook/SKILL.md` | `agent -p ... --output-format text` |
-| **OpenCode** | `~/.local/share/opencode/opencode.db` (read-only SQLite) + Hook IPC | `~/.config/opencode/plugins/megacook.js` (`chat.message`, fail-open) | `~/.config/opencode/skills/megacook/SKILL.md` | `opencode run ...` (+ local service probe) |
-| **Grok Build** | `~/.grok/*.jsonl` + Hook IPC | `~/.grok/hooks/megacook.json` (fail-open) | `~/.grok/skills/megacook/SKILL.md` | `grok --no-auto-update -p ... --output-format plain` |
-| **Antigravity (`agy`)** | `~/.gemini/antigravity/*.jsonl` + Hook IPC | `~/.gemini/config/hooks.json` (`UserPromptSubmit`, fail-open) | `~/.agents/skills/megacook/SKILL.md` | `agy -p ... --output-format json --sandbox` |
-| **T3 Code** | `~/.t3code/*.jsonl` + inherits Codex session + Hook IPC | Uses underlying agent hook | `~/.agents/skills/megacook/SKILL.md` | Uses underlying agent CLI |
+All JSON hook installers refuse to overwrite malformed JSON or JSONC (comments / trailing commas) and preserve other hooks on both install and uninstall.
 
 ---
 
-## Privacy Guarantees
+## Platform Support & Limitations
 
-1. **Allowlist-only observation**: `megacook` only reads inputs when the focused window matches an allowlisted coding agent (`Cursor`, `Codex`, `OpenCode`, `Grok`, `Antigravity`, `T3 Code`). Terminals are off by default unless explicitly opted in.
-2. **Never reads password fields**: hard-blocked at the OS accessibility layer (`ROLE_PASSWORD_TEXT` on Linux AT-SPI2, `AXSecureTextField` on macOS, `CurrentIsPassword()` on Windows UIA).
-3. **Always visible & easy to pause**: live `Observing` / `Paused` indicator in both the overlay header and main window sidebar.
-4. **Local-only & ephemeral drafts**: zero telemetry, zero keystroke logging, drafts stay in memory only; only your vocabulary is persisted to `~/.config/megacook/vocab.json`.
-5. **Fail-open hooks**: `megacook hook <agent>` streams context over a `0600` local Unix socket (or loopback port on Windows) and always exits `0` so it never blocks your coding agent.
-
-## License
-
-MIT
+- **Linux (Hyprland / Sway / X11)**: Full build, unit & integration tests, and headless Rune PNG rendering verified on Linux. Active window detection uses `hyprctl`, `swaymsg`, or `xdotool`; live draft reading/writing uses AT-SPI2 over D-Bus (`zbus`). Live desktop AT-SPI2 interaction with Electron apps depends on accessibility being enabled in the target app.
+- **Windows**: `src/platform/windows.rs` (Win32 `GetForegroundWindow` + `QueryFullProcessImageNameW` + UI Automation `ValuePattern`/`TextPattern` + `CurrentIsPassword()`) is typechecked against `windows 0.61` for `x86_64-pc-windows-msvc`, but has not been run on a live Windows desktop here.
+- **macOS**: `src/platform/macos.rs` (`AXIsProcessTrusted`, `AXUIElement`, `AXSecureTextField` role/subrole guard, `osascript` frontmost app + title) is typechecked for `aarch64-apple-darwin`, but has not been run on a live macOS desktop here (requires Accessibility permission in System Settings).
+- **Terminal CLIs**: Live accessibility reading inside terminal emulators is off by default; use `megacook composer` or enable terminal title matching in `PrivacyPolicy`.
+- **Agent CLIs**: Real agent CLIs (Codex, Cursor, Grok Build, Antigravity, OpenCode, T3 Code) are not installed in this build environment, so hook payloads and AI CLI calls are verified against official documentation and integration-tested with fake platform/AI harnesses.

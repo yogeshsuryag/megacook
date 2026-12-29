@@ -89,7 +89,7 @@ pub fn analyze_offline(draft: &str, terms: &[Term], context: Option<&ChatContext
     let mut used_terms = Vec::new();
     let mut raw_hits: Vec<Suggestion> = Vec::new();
 
-    let ctx_topic = context.and_then(|c| c.short_topic());
+    let _ = context;
 
     for term in terms {
         if find_case_insensitive_span(draft, &term.term).is_some() {
@@ -99,10 +99,7 @@ pub fn analyze_offline(draft: &str, terms: &[Term], context: Option<&ChatContext
         for phrase in &term.replaces {
             if let Some((start, end)) = find_case_insensitive_span(draft, phrase) {
                 let matched = draft.get(start..end).unwrap_or(phrase).to_string();
-                let reason = match &ctx_topic {
-                    Some(topic) => format!("{} (fits active chat: {})", term.meaning, topic),
-                    None => term.meaning.clone(),
-                };
+                let reason = term.meaning.clone();
                 raw_hits.push(Suggestion {
                     id: format!("offline:{}:{start}", term.id),
                     vague_phrase: matched,

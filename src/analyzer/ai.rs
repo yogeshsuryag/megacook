@@ -119,12 +119,20 @@ fn opencode_service_reachable() -> bool {
 }
 
 /// Manages debounced, cancellable, cached, rate-limited AI suggestion requests.
+pub type AiCliRunner = Arc<
+    dyn Fn(&str, Option<&ChatContext>, &[Term], Option<&str>) -> Result<Vec<Suggestion>, String>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
 pub struct AiSuggestionEngine {
     generation: Arc<AtomicU64>,
     cache: Arc<Mutex<LruCache>>,
     rate_window: Arc<Mutex<VecDeque<Instant>>>,
     max_per_minute: usize,
     debounce: Duration,
+    runner: Option<AiCliRunner>,
 }
 
 struct LruCache {
@@ -176,6 +184,19 @@ impl AiSuggestionEngine {
             rate_window: Arc::new(Mutex::new(VecDeque::new())),
             max_per_minute,
             debounce,
+            runner: None,
+        }
+    }
+
+    /// Create an engine backed by a custom runner (used in integration tests with a fake AI CLI).
+    pub fn with_runner(debounce: Duration, max_per_minute: usize, runner: AiCliRunner) -> Self {
+        Self {
+            generation: Arc::new(AtomicU64::new(0)),
+            cache: Arc::new(Mutex::new(LruCache::new(64))),
+            rate_window: Arc::new(Mutex::new(VecDeque::new())),
+            max_per_minute,
+            debounce,
+            runner: Some(runner),
         }
     }
 
@@ -220,6 +241,7 @@ impl AiSuggestionEngine {
         let rate_window = Arc::clone(&self.rate_window);
         let max_per_minute = self.max_per_minute;
         let debounce = self.debounce;
+        let runner = self.runner.clone();
 
         std::thread::spawn(move || {
             std::thread::sleep(debounce);
@@ -254,7 +276,11 @@ impl AiSuggestionEngine {
                 w.push_back(now);
             }
 
-            let result = query_installed_agent(&draft, context.as_ref(), &vocab, preferred_agent.as_deref());
+            let result = if let Some(ref custom) = runner {
+                custom(&draft, context.as_ref(), &vocab, preferred_agent.as_deref())
+            } else {
+                query_installed_agent(&draft, context.as_ref(), &vocab, preferred_agent.as_deref())
+            };
             if gen_ref.load(Ordering::SeqCst) != req_gen {
                 return; // Cancelled while agent CLI was running.
             }
@@ -289,7 +315,11 @@ impl AiSuggestionEngine {
         if !self.allow_rate() {
             return Err("Rate limit reached; using offline matcher.".to_string());
         }
-        let result = query_installed_agent(draft, context, vocab, preferred_agent)?;
+        let result = if let Some(ref custom) = self.runner {
+            custom(draft, context, vocab, preferred_agent)?
+        } else {
+            query_installed_agent(draft, context, vocab, preferred_agent)?
+        };
         self.cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())

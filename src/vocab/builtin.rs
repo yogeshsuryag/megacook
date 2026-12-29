@@ -53,7 +53,7 @@ pub fn poteto_43() -> Vec<Term> {
             term: "implicit state machines".to_string(),
             category: Category::Engineering,
             source: "poteto-43".to_string(),
-            meaning: "Tangled boolean flags (`isLoading`, `isError`, `hasData`) that secretly model states and allow impossible combinations.".to_string(),
+            meaning: "Tangled boolean flags (isLoading, isError, hasData) that secretly model states and allow impossible combinations.".to_string(),
             replaces: vec!["too many boolean flags".to_string(), "confusing flags".to_string(), "messy loading states".to_string(), "impossible states".to_string(), "boolean soup".to_string(), "tangled states".to_string()],
             example_before: "Clean up these confusing flags so we don't get weird loading states.".to_string(),
             example_after: "Replace the implicit state machines (boolean flags) with an explicit discriminated-union state machine.".to_string(),

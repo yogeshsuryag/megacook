@@ -65,6 +65,7 @@ impl Default for VocabFile {
 pub struct VocabStore {
     path: PathBuf,
     data: VocabFile,
+    persist: bool,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -109,6 +110,15 @@ impl VocabStore {
         Self::load_from(default_vocab_path())
     }
 
+    /// Ephemeral in-memory store seeded with poteto's 43 terms. Never writes to disk.
+    pub fn in_memory() -> Self {
+        Self {
+            path: PathBuf::from("<in-memory>"),
+            data: VocabFile::default(),
+            persist: false,
+        }
+    }
+
     pub fn load_from(path: PathBuf) -> Self {
         let data = if path.exists() {
             fs::read_to_string(&path)
@@ -119,7 +129,7 @@ impl VocabStore {
         } else {
             VocabFile::default()
         };
-        Self { path, data }
+        Self { path, data, persist: true }
     }
 
     pub fn path(&self) -> &Path {
@@ -143,6 +153,9 @@ impl VocabStore {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        if !self.persist {
+            return Ok(());
+        }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }

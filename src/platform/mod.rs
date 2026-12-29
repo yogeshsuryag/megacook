@@ -1,9 +1,10 @@
-//! Cross-platform OS accessibility reader, in-place text applier, and strict privacy allowlist.
+//! Cross-platform OS accessibility reader, verified in-place text applier, and strict privacy allowlist.
 //!
 //! Privacy invariants:
-//! - Only observes explicitly allowlisted coding-agent apps.
-//! - Only polls while observation is enabled (easy one-click/hotkey pause).
+//! - Only observes explicitly allowlisted coding-agent apps (allowlist checked BEFORE reading any text).
+//! - Only polls while observation is enabled (atomic pause flag stops reads immediately).
 //! - Refuses password / secure text fields at the OS accessibility layer.
+//! - Verified Accept only writes back to the exact same allowlisted app/field if it still holds the expected draft.
 //! - Zero keystroke logging, zero telemetry, drafts live in memory only.
 
 #[cfg(target_os = "linux")]
@@ -23,7 +24,7 @@ pub struct ScreenRect {
     pub height: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FocusedDraft {
     pub app_name: String,
     pub agent_id: String,
@@ -31,6 +32,60 @@ pub struct FocusedDraft {
     pub text: String,
     pub anchor: Option<ScreenRect>,
     pub can_replace_in_place: bool,
+}
+
+/// Identity + snapshot of the allowlisted field a draft came from, used to guard Accept writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedTarget {
+    pub agent_id: String,
+    pub app_name: String,
+    pub window_title: String,
+    pub expected_draft: String,
+}
+
+impl ObservedTarget {
+    pub fn from_focused(focused: &FocusedDraft) -> Self {
+        Self {
+            agent_id: focused.agent_id.clone(),
+            app_name: focused.app_name.clone(),
+            window_title: focused.window_title.clone(),
+            expected_draft: focused.text.clone(),
+        }
+    }
+
+    pub fn matches(&self, current: &FocusedDraft) -> bool {
+        self.agent_id == current.agent_id
+            && self.app_name == current.app_name
+            && self.expected_draft == current.text
+    }
+}
+
+/// Abstraction over OS accessibility so integration tests can drive the live pipeline with a fake source.
+pub trait PlatformBackend: Send + Sync {
+    fn read_focused_draft(&self, policy: &PrivacyPolicy) -> Option<FocusedDraft>;
+    fn apply_text_in_place_verified(
+        &self,
+        policy: &PrivacyPolicy,
+        target: &ObservedTarget,
+        new_text: &str,
+    ) -> Result<(), String>;
+}
+
+pub struct OsPlatformBackend;
+
+impl PlatformBackend for OsPlatformBackend {
+    fn read_focused_draft(&self, policy: &PrivacyPolicy) -> Option<FocusedDraft> {
+        read_focused_draft(policy)
+    }
+
+    fn apply_text_in_place_verified(
+        &self,
+        policy: &PrivacyPolicy,
+        target: &ObservedTarget,
+        new_text: &str,
+    ) -> Result<(), String> {
+        apply_text_in_place_verified(policy, target, new_text)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -150,8 +205,26 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
     }
 }
 
-/// Apply the improved prompt text in place inside the focused coding-agent input.
-pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
+/// Replace the currently focused allowlisted input field ONLY if it still belongs to `target`
+/// and still contains `target.expected_draft`. Never writes into an arbitrary focused field.
+pub fn apply_text_in_place_verified(
+    policy: &PrivacyPolicy,
+    target: &ObservedTarget,
+    new_text: &str,
+) -> Result<(), String> {
+    if !policy.observing {
+        return Err("Observation is paused; refused to modify focused field.".to_string());
+    }
+    let Some(current) = read_focused_draft(policy) else {
+        return Err("No allowlisted coding-agent input is currently focused.".to_string());
+    };
+    if !target.matches(&current) {
+        return Err(
+            "Focused app or draft changed since the suggestion was generated; skipped write."
+                .to_string(),
+        );
+    }
+
     #[cfg(target_os = "linux")]
     {
         linux::apply_text_in_place(new_text)
@@ -171,7 +244,6 @@ pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
     }
 }
 
-/// Read clipboard text for the terminal CLI Composer overlay fallback.
 pub fn read_clipboard_text() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -191,7 +263,6 @@ pub fn read_clipboard_text() -> Option<String> {
     }
 }
 
-/// Copy text to clipboard (and optionally paste back in Composer mode).
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
@@ -220,13 +291,52 @@ mod tests {
     fn privacy_allowlist_blocks_non_agent_apps_and_respects_pause() {
         let mut policy = PrivacyPolicy::default();
         assert_eq!(
-            policy.match_allowed_agent("Cursor", "main.rs - Cursor"),
-            Some("cursor".to_string())
+            policy.match_allowed_agent("Cursor", "hacx - Cursor").as_deref(),
+            Some("cursor")
         );
-        assert_eq!(policy.match_allowed_agent("1Password", "Vault"), None);
-        assert_eq!(policy.match_allowed_agent("Firefox", "Bank Login"), None);
+        assert_eq!(
+            policy.match_allowed_agent("1Password", "Vault").as_deref(),
+            None
+        );
+        assert_eq!(
+            policy.match_allowed_agent("Firefox", "Bank Login").as_deref(),
+            None
+        );
+        assert_eq!(
+            policy.match_allowed_agent("ghostty", "codex - ~/Projects").as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            policy.match_allowed_agent("ghostty", "bash").as_deref(),
+            None
+        );
 
         policy.observing = false;
-        assert_eq!(policy.match_allowed_agent("Cursor", "main.rs - Cursor"), None);
+        assert_eq!(
+            policy.match_allowed_agent("Cursor", "hacx - Cursor"),
+            None
+        );
+    }
+
+    #[test]
+    fn observed_target_rejects_mismatched_app_or_changed_draft() {
+        let focused = FocusedDraft {
+            app_name: "Cursor".to_string(),
+            agent_id: "cursor".to_string(),
+            window_title: "hacx - Cursor".to_string(),
+            text: "don't guess".to_string(),
+            anchor: None,
+            can_replace_in_place: true,
+        };
+        let target = ObservedTarget::from_focused(&focused);
+        assert!(target.matches(&focused));
+
+        let mut changed_text = focused.clone();
+        changed_text.text = "something else".to_string();
+        assert!(!target.matches(&changed_text));
+
+        let mut changed_app = focused.clone();
+        changed_app.app_name = "Slack".to_string();
+        assert!(!target.matches(&changed_app));
     }
 }

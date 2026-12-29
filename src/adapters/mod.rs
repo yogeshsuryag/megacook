@@ -163,7 +163,7 @@ fn resolve_paths(agent: &str, scope_project: bool, home: &Path, project: &Path) 
             } else {
                 home.join(".agents/skills/megacook/SKILL.md")
             },
-            detect_dirs: vec![home.join(".t3code"), xdg_config.join("t3code")],
+            detect_dirs: vec![home.join(".t3"), xdg_config.join("t3code")],
             detect_bins: vec!["t3code"],
         },
         _ => return Err(format!("Unsupported agent: {agent}")),
@@ -364,24 +364,32 @@ pub fn install_agent_in(
                 list.push(json!({ "command": hook_command_for("cursor") }));
             }
             "grok-build" => {
-                root.insert("name".to_string(), json!("megacook"));
-                root.insert("event".to_string(), json!("UserPromptSubmit"));
-                root.insert("command".to_string(), json!(hook_command_for("grok-build")));
-                root.insert("failOpen".to_string(), json!(true));
+                // Verified against https://docs.grok.com/build/features/hooks
+                root.clear();
+                root.insert(
+                    "hooks".to_string(),
+                    json!({
+                        "UserPromptSubmit": [
+                            {
+                                "hooks": [
+                                    { "type": "command", "command": hook_command_for("grok-build"), "timeout": 10 }
+                                ]
+                            }
+                        ]
+                    }),
+                );
             }
             "antigravity" => {
-                let hooks = root
-                    .entry("hooks")
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .ok_or("hooks field is not an object")?;
-                let list = hooks
-                    .entry("UserPromptSubmit")
-                    .or_insert_with(|| Value::Array(Vec::new()))
-                    .as_array_mut()
-                    .ok_or("UserPromptSubmit is not an array")?;
-                list.retain(|e| !entry_is_megacook(e));
-                list.push(json!({ "type": "command", "command": hook_command_for("antigravity") }));
+                // Verified against https://antigravity.google/docs/ide/hooks/
+                // Top-level key is a hook-set name; PreInvocation lists handler objects directly.
+                root.insert(
+                    "megacook".to_string(),
+                    json!({
+                        "PreInvocation": [
+                            { "type": "command", "command": hook_command_for("antigravity"), "timeout": 10 }
+                        ]
+                    }),
+                );
             }
             _ => {}
         }
@@ -453,6 +461,20 @@ pub fn uninstall_agent_in(
             });
             if !dry_run {
                 let _ = fs::remove_file(&hook_file);
+            }
+        } else if agent == "antigravity" {
+            let mut root = read_json_object_strict(&hook_file)?;
+            root.remove("megacook");
+            let serialized = serde_json::to_string_pretty(&Value::Object(root))
+                .map_err(|e| e.to_string())?
+                + "\n";
+            actions.push(InstallAction {
+                kind: "prune-json".to_string(),
+                path: hook_file.clone(),
+                detail: "Remove megacook hook set from antigravity config".to_string(),
+            });
+            if !dry_run {
+                write_atomic(&hook_file, &serialized)?;
             }
         } else {
             let mut root = read_json_object_strict(&hook_file)?;

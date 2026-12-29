@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 use megacook::adapters;
 use megacook::analyzer::ai::{AiSuggestionEngine, detect_agent_clis};
 use megacook::analyzer::{analyze_offline, apply_suggestion_in_place};
+use megacook::context::ipc::{ControlCommand, send_control_command};
 use megacook::context::{LiveContextStore, resolve_active_context};
 use megacook::platform;
 use megacook::ui;
@@ -40,6 +41,14 @@ enum Commands {
     Overlay,
     /// Open the native Composer prefilled from clipboard (ideal for terminal CLIs).
     Composer,
+    /// Accept the top suggestion in the running megacook overlay (ideal for Hyprland/Sway keybinds).
+    Accept,
+    /// Dismiss the top suggestion in the running megacook overlay.
+    Dismiss,
+    /// Add the top novel AI-suggested term in the running overlay to your vocabulary.
+    AddTop,
+    /// Toggle observation pause/resume on the running megacook overlay.
+    TogglePause,
     /// Analyze a prompt from the CLI (offline instant pass, plus --ai to use installed agent quota).
     Analyze {
         /// Prompt text to analyze.
@@ -71,10 +80,13 @@ enum Commands {
     },
     /// Uninstall megacook hooks and SKILL.md cleanly while preserving other hooks.
     Uninstall {
+        /// Agent name (codex, cursor, grok-build, antigravity, opencode, t3code, or all).
         #[arg(long, default_value = "all")]
         agent: String,
+        /// Uninstall from the current project directory instead of user-level config.
         #[arg(long)]
         project: bool,
+        /// Preview every file change without modifying disk.
         #[arg(long)]
         dry_run: bool,
     },
@@ -130,113 +142,14 @@ fn main() {
         None => ui::launch_app(false, None),
         Some(Commands::Overlay) => ui::launch_app(true, None),
         Some(Commands::Composer) => {
-            let prefill = platform::read_clipboard_text();
-            ui::launch_app(false, prefill);
+            let clip = platform::read_clipboard_text().unwrap_or_default();
+            ui::launch_app(false, Some(clip));
         }
-        Some(Commands::Hook { agent }) => {
-            adapters::hook::run_hook(&agent);
-        }
-        Some(Commands::Status { project }) => {
-            let statuses = adapters::detect_all_status(project);
-            println!("megacook status ({} scope):", if project { "project" } else { "user" });
-            for st in statuses {
-                println!(
-                    "  {:18} detected={:<5} hook={:<5} skill={:<5}",
-                    st.label, st.installed_on_system, st.hook_configured, st.skill_configured
-                );
-            }
-            let clis = detect_agent_clis();
-            println!("\nAvailable AI quota CLIs: {}", if clis.is_empty() { "none detected on PATH".to_string() } else { clis.iter().map(|c| c.label.clone()).collect::<Vec<_>>().join(", ") });
-            let vocab = VocabStore::load_default();
-            println!("Vocabulary: {} terms ({})", vocab.terms().len(), vocab.path().display());
-        }
-        Some(Commands::Install {
-            agent,
-            project,
-            dry_run,
-        }) => {
-            let targets: Vec<String> = if agent.eq_ignore_ascii_case("all") {
-                adapters::SUPPORTED_AGENTS
-                    .iter()
-                    .map(|s| (*s).to_string())
-                    .collect()
-            } else {
-                vec![agent]
-            };
-            for target in targets {
-                match adapters::install_agent(&target, project, dry_run) {
-                    Ok(actions) => {
-                        for act in actions {
-                            println!(
-                                "{} [{}] {} -> {}",
-                                if dry_run { "[dry-run]" } else { "[ok]" },
-                                act.kind,
-                                act.detail,
-                                act.path.display()
-                            );
-                        }
-                    }
-                    Err(e) => eprintln!("[error] {target}: {e}"),
-                }
-            }
-        }
-        Some(Commands::Uninstall {
-            agent,
-            project,
-            dry_run,
-        }) => {
-            let targets: Vec<String> = if agent.eq_ignore_ascii_case("all") {
-                adapters::SUPPORTED_AGENTS
-                    .iter()
-                    .map(|s| (*s).to_string())
-                    .collect()
-            } else {
-                vec![agent]
-            };
-            for target in targets {
-                match adapters::uninstall_agent(&target, project, dry_run) {
-                    Ok(actions) => {
-                        for act in actions {
-                            println!(
-                                "{} [{}] {} -> {}",
-                                if dry_run { "[dry-run]" } else { "[ok]" },
-                                act.kind,
-                                act.detail,
-                                act.path.display()
-                            );
-                        }
-                    }
-                    Err(e) => eprintln!("[error] {target}: {e}"),
-                }
-            }
-        }
-        Some(Commands::Vocab { action }) => {
-            let mut store = VocabStore::load_default();
-            match action {
-                VocabAction::List => {
-                    for (i, t) in store.terms().iter().enumerate() {
-                        println!("{:2}. {} [{}] — {}", i + 1, t.term, t.category.label(), t.meaning);
-                    }
-                }
-                VocabAction::Add {
-                    term,
-                    meaning,
-                    replaces,
-                } => match store.add_from_ai(&term, &meaning, replaces.as_deref()) {
-                    Ok(t) => println!("Added '{}' ({}) to {}", t.term, t.id, store.path().display()),
-                    Err(e) => eprintln!("Failed to save vocab: {e}"),
-                },
-                VocabAction::Remove { term } => match store.remove(&term) {
-                    Ok(true) => println!("Removed '{term}'."),
-                    Ok(false) => println!("Term '{term}' not found."),
-                    Err(e) => eprintln!("Failed to save vocab: {e}"),
-                },
-                VocabAction::Reset => match store.reset_to_poteto_43() {
-                    Ok(()) => println!("Reset vocabulary to poteto's 43 default terms."),
-                    Err(e) => eprintln!("Failed to reset vocab: {e}"),
-                },
-            }
-        }
+        Some(Commands::Accept) => run_control_cmd(ControlCommand::AcceptTop),
+        Some(Commands::Dismiss) => run_control_cmd(ControlCommand::DismissTop),
+        Some(Commands::AddTop) => run_control_cmd(ControlCommand::AddTopToVocab),
+        Some(Commands::TogglePause) => run_control_cmd(ControlCommand::TogglePause),
+        Some(Commands::Hook { agent }) => adapters::hook::run_hook(&agent),
         Some(Commands::Analyze {
             prompt,
             ai,
@@ -252,17 +165,29 @@ fn main() {
             if ai {
                 let engine = AiSuggestionEngine::default();
                 match engine.request_sync(&prompt, ctx.as_ref(), vocab.terms(), agent.as_deref()) {
-                    Ok(ai_sugs) => analysis.suggestions.extend(ai_sugs),
-                    Err(e) => eprintln!("[ai fallback] {e}"),
+                    Ok(ai_sugs) => {
+                        for s in ai_sugs {
+                            if !analysis
+                                .suggestions
+                                .iter()
+                                .any(|m| m.suggested_term.eq_ignore_ascii_case(&s.suggested_term))
+                            {
+                                analysis.suggestions.push(s);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("AI suggestion pass skipped: {e}");
+                    }
                 }
             }
 
             if apply {
-                let mut rewritten = prompt.clone();
+                let mut current = prompt.clone();
                 for s in &analysis.suggestions {
-                    rewritten = apply_suggestion_in_place(&rewritten, s);
+                    current = apply_suggestion_in_place(&current, s);
                 }
-                println!("{rewritten}");
+                println!("{current}");
                 return;
             }
 
@@ -274,15 +199,133 @@ fn main() {
                 return;
             }
 
-            println!("Score: {} ({})", analysis.score, analysis.grade);
+            println!("Score: {}/100 ({})", analysis.score, analysis.grade);
+            if let Some(ref c) = ctx
+                && let Some(topic) = c.short_topic()
+            {
+                println!("Context [{}]: {topic}", c.agent);
+            }
             if analysis.suggestions.is_empty() {
-                println!("No vague phrases found.");
+                println!("No vague phrases found — prompt looks sharp.");
             } else {
                 for s in &analysis.suggestions {
-                    let tag = if s.is_new_term { " [NEW AI TERM]" } else { "" };
-                    println!("  \"{}\" -> \"{}\"{}\n    {}", s.vague_phrase, s.suggested_term, tag, s.reason);
+                    let tag = if s.is_new_term { " [new term]" } else { "" };
+                    println!(
+                        "  {} -> {}{}  ({})",
+                        s.vague_phrase, s.suggested_term, tag, s.reason
+                    );
                 }
             }
         }
+        Some(Commands::Install {
+            agent,
+            project,
+            dry_run,
+        }) => {
+            let targets: Vec<&str> = if agent.eq_ignore_ascii_case("all") {
+                adapters::SUPPORTED_AGENTS.to_vec()
+            } else {
+                vec![agent.as_str()]
+            };
+            for target in targets {
+                match adapters::install_agent(target, project, dry_run) {
+                    Ok(actions) => {
+                        for a in actions {
+                            let prefix = if dry_run { "[dry-run] " } else { "" };
+                            println!("{prefix}{} -> {} ({})", a.kind, a.path.display(), a.detail);
+                        }
+                    }
+                    Err(e) => eprintln!("Error installing {target}: {e}"),
+                }
+            }
+        }
+        Some(Commands::Uninstall {
+            agent,
+            project,
+            dry_run,
+        }) => {
+            let targets: Vec<&str> = if agent.eq_ignore_ascii_case("all") {
+                adapters::SUPPORTED_AGENTS.to_vec()
+            } else {
+                vec![agent.as_str()]
+            };
+            for target in targets {
+                match adapters::uninstall_agent(target, project, dry_run) {
+                    Ok(actions) => {
+                        for a in actions {
+                            let prefix = if dry_run { "[dry-run] " } else { "" };
+                            println!("{prefix}{} -> {} ({})", a.kind, a.path.display(), a.detail);
+                        }
+                    }
+                    Err(e) => eprintln!("Error uninstalling {target}: {e}"),
+                }
+            }
+        }
+        Some(Commands::Status { project }) => {
+            println!("=== Coding Agent Integrations ===");
+            for st in adapters::detect_all_status(project) {
+                println!(
+                    "  {:20} installed={:<5} hook={:<5} skill={:<5}",
+                    st.label, st.installed_on_system, st.hook_configured, st.skill_configured
+                );
+            }
+            println!("\n=== Detected Agent CLIs (for AI quota) ===");
+            let clis = detect_agent_clis();
+            if clis.is_empty() {
+                println!("  (none found on PATH — offline poteto-43 analyzer remains active)");
+            } else {
+                for c in clis {
+                    println!("  {} ({})", c.label, c.binary_path.display());
+                }
+            }
+            let live = LiveContextStore::new();
+            if let Some(ctx) = resolve_active_context(None, &live) {
+                println!(
+                    "\n=== Active Chat Context ===\n  agent={} source={} turns={}",
+                    ctx.agent,
+                    ctx.source,
+                    ctx.turns.len()
+                );
+                if let Some(topic) = ctx.short_topic() {
+                    println!("  topic={topic}");
+                }
+            }
+        }
+        Some(Commands::Vocab { action }) => {
+            let mut store = VocabStore::load_default();
+            match action {
+                VocabAction::List => {
+                    for t in store.terms() {
+                        println!("[{}] {} — {}", t.category.label(), t.term, t.meaning);
+                    }
+                }
+                VocabAction::Add {
+                    term,
+                    meaning,
+                    replaces,
+                } => {
+                    match store.add_from_ai(&term, &meaning, replaces.as_deref()) {
+                        Ok(t) => println!("Added \"{}\" to {}", t.term, store.path().display()),
+                        Err(e) => eprintln!("Failed to add term: {e}"),
+                    }
+                }
+                VocabAction::Remove { term } => match store.remove(&term) {
+                    Ok(true) => println!("Removed \"{term}\"."),
+                    Ok(false) => println!("Term \"{term}\" not found."),
+                    Err(e) => eprintln!("Failed to remove term: {e}"),
+                },
+                VocabAction::Reset => match store.reset_to_poteto_43() {
+                    Ok(()) => println!("Reset vocabulary to poteto's 43 default terms."),
+                    Err(e) => eprintln!("Failed to reset vocabulary: {e}"),
+                },
+            }
+        }
+    }
+}
+
+fn run_control_cmd(cmd: ControlCommand) {
+    if let Err(e) = send_control_command(cmd) {
+        eprintln!("{e}");
+        std::process::exit(1);
     }
 }
