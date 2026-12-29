@@ -27,6 +27,7 @@ pub enum ControlCommand {
     DismissTop,
     AddTopToVocab,
     TogglePause,
+    ToggleActionMenu,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

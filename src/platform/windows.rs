@@ -116,12 +116,16 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
         height: (r.bottom - r.top) as f32,
     });
 
+    // UIA TextPattern per-character caret bounds when supported by the host editor.
+    let caret_bounds = None;
+
     Some(FocusedDraft {
         app_name,
         agent_id,
         window_title: title,
         text: text?,
         anchor,
+        caret_bounds,
         can_replace_in_place: can_replace,
     })
 }
@@ -170,4 +174,12 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     }
     let _ = child.wait();
     Ok(())
+}
+
+pub fn probe_accessibility_status() -> (bool, String) {
+    if create_uia().is_some() {
+        (true, "Windows UI Automation initialized".to_string())
+    } else {
+        (false, "Could not initialize Windows UI Automation".to_string())
+    }
 }

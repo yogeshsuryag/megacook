@@ -1,389 +1,430 @@
-//! Compact, unobtrusive Grammarly-style non-focus-stealing floating suggestion overlay.
-//! Renders the active agent + chat context strip, score badge, AI toggle, and up to 3 actionable
-//! suggestions with safe modifier shortcuts (Ctrl/Cmd+Alt+Enter) and + Add to vocab.
+//! Ghost suggestion surfaces for megacook v2:
+//! 1. Inline Ghost Mode (01-ghost-inline.png): click-through transparent overlay with a subtle
+//!    1.5pt underline beneath the matched vague phrase, faint ghost replacement text after the
+//!    caret, and a compact Tab keycap.
+//! 2. Fallback Ghost Strip + Action Menu (02-fallback-strip-and-menu.png): 36pt floating strip
+//!    for terminals / hosts without character coordinates, plus the 248pt Raycast action menu.
 
-use crate::analyzer::{Suggestion, SuggestionSource};
-use crate::ui::{AppState, shortcut_label, theme};
-use rune::{Cx, El, col, el, row, spacer, text};
+use super::components::{hairline_h, hairline_v, inline_keycap, keycap, keycap_chord};
+use super::{AppState, tokens};
+use crate::analyzer::Suggestion;
+use crate::platform::OverlayDisplayMode;
+use rune::el::{col, el, row, text};
+use rune::El;
 
-pub fn view_overlay(s: &AppState, cx: &mut Cx<AppState>) -> El {
-    view_overlay_inner(s, cx, false)
-}
-
-pub fn view_overlay_embedded(s: &AppState, cx: &mut Cx<AppState>) -> El {
-    view_overlay_inner(s, cx, true)
-}
-
-fn view_overlay_inner(s: &AppState, _: &mut Cx<AppState>, from_composer: bool) -> El {
-    let status_dot_color = if s.privacy.observing {
-        theme::EMERALD
-    } else {
-        theme::TEXT_MUTED
-    };
-    let status_label = if !s.privacy.observing {
-        "Paused".to_string()
-    } else if let Some(ref agent) = s.active_agent {
-        agent.clone()
-    } else {
-        "Listening".to_string()
+/// Main entry point for the floating overlay surface (automatically chooses inline ghost
+/// vs fallback strip based on character/caret bounds and user preference).
+pub fn view_overlay(s: &AppState, _cx: &mut rune::Cx<AppState>) -> El {
+    let Some(sug) = s.active_suggestion() else {
+        return el().w_full().h_full().fill(tokens::TRANSPARENT);
     };
 
-    let score_color = match s.analysis.score {
-        90..=100 => theme::EMERALD,
-        70..=89 => theme::AMBER,
-        _ => theme::CORAL,
-    };
-
-    let mut header = row()
-        .w_full()
-        .center_y()
-        .gap(6.0)
-        .child(el().size(7.0, 7.0).radius(4.0).fill(status_dot_color))
-        .child(text("megacook").font(theme::FONT_LABEL).color(theme::AMBER))
-        .child(
-            text(status_label)
-                .font(theme::FONT_CAPTION)
-                .color(theme::TEXT_SECONDARY),
-        );
-
-    if s.ai_loading {
-        header = header.child(
-            text("· AI...")
-                .font(theme::FONT_CAPTION)
-                .color(theme::SKY),
-        );
+    match s.effective_overlay_mode() {
+        OverlayDisplayMode::InlineGhost(_) => view_inline_ghost_overlay(s, &sug),
+        OverlayDisplayMode::FallbackStrip => view_fallback_strip_overlay(s, &sug),
     }
+}
 
-    header = header
-        .child(spacer())
+/// 01-ghost-inline.png — Click-through transparent inline ghost overlay.
+/// Renders the subtle 1.5pt underline under the vague phrase and faint ghost text + Tab keycap
+/// immediately to the right of the caret.
+pub fn view_inline_ghost_overlay(s: &AppState, sug: &Suggestion) -> El {
+    let accept_label = s.effective_accept_keycap();
+
+    let mut ghost_row = row()
+        .key("inline-ghost-row")
+        .gap(tokens::SPACE_6)
+        .center_y()
+        // Vague phrase underline indicator (subtle 1.5pt line aligned with the host phrase)
         .child(
-            el().px(7.0)
-                .py(2.0)
-                .radius(99.0)
-                .fill(score_color.alpha(0.15))
-                .border(1.0, score_color.alpha(0.35))
+            col()
+                .gap(tokens::SPACE_2)
                 .child(
-                    text(format!("{} · {}", s.analysis.score, s.analysis.grade))
-                        .font(theme::FONT_CAPTION)
-                        .color(score_color),
+                    text(&sug.vague_phrase)
+                        .font(tokens::FONT_INLINE_GHOST)
+                        .color(tokens::TEXT_PRIMARY),
+                )
+                .child(
+                    el().w_full()
+                        .h(tokens::UNDERLINE_THICKNESS)
+                        .fill(tokens::UNDERLINE_VAGUE),
                 ),
         )
+        // Caret hair marker
         .child(
-            el().key(if from_composer {
-                "composer-ai-toggle"
-            } else {
-                "overlay-ai-toggle"
-            })
-            .px(7.0)
-            .py(2.0)
-            .radius(5.0)
-            .fill(if s.ai_enabled {
-                theme::SKY_SOFT
-            } else {
-                theme::SURFACE_RAISED
-            })
-            .border(
-                1.0,
-                if s.ai_enabled {
-                    theme::SKY.alpha(0.4)
-                } else {
-                    theme::BORDER
-                },
-            )
-            .child(
-                text(if s.ai_enabled { "AI On" } else { "AI Off" })
-                    .font(theme::FONT_CAPTION)
-                    .color(if s.ai_enabled {
-                        theme::SKY
-                    } else {
-                        theme::TEXT_MUTED
-                    }),
-            )
-            .on_press(|s: &mut AppState| {
-                s.toggle_ai();
-            }),
+            el().w(tokens::GHOST_CARET_W)
+                .h(tokens::GHOST_CARET_H)
+                .fill(tokens::TEXT_PRIMARY),
+        )
+        // Faint Cotypist-style ghost replacement text
+        .child(
+            text(&sug.suggested_term)
+                .font(tokens::FONT_INLINE_GHOST)
+                .color(tokens::TEXT_GHOST),
         );
 
-    if !from_composer {
-        header = header.child(
-            el().key("overlay-pause-btn")
-                .px(7.0)
-                .py(2.0)
-                .radius(5.0)
-                .fill(theme::SURFACE_RAISED)
-                .border(1.0, theme::BORDER)
-                .child(
-                    text(if s.privacy.observing { "Pause" } else { "Resume" })
-                        .font(theme::FONT_CAPTION)
-                        .color(theme::TEXT_SECONDARY),
-                )
-                .on_press(|s: &mut AppState| {
-                    s.toggle_observing();
-                }),
-        );
+    if s.settings_store.settings.show_tab_keycap {
+        ghost_row = ghost_row.child(inline_keycap(accept_label));
     }
 
-    let ctx_strip = s
-        .active_context
-        .as_ref()
-        .and_then(|c| c.short_topic())
-        .map(|topic| {
-            row()
-                .w_full()
-                .px(8.0)
-                .py(4.0)
-                .radius(6.0)
-                .fill(theme::SURFACE)
-                .border(1.0, theme::BORDER)
-                .gap(6.0)
-                .center_y()
-                .child(text("CTX").font(theme::FONT_CAPTION).color(theme::SKY))
-                .child(
-                    text(topic)
-                        .font(theme::FONT_CAPTION)
-                        .color(theme::TEXT_SECONDARY)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-        });
-
-    let visible = s.visible_suggestions();
-    let mut cards = col().w_full().gap(6.0);
-    if !s.privacy.observing && !from_composer {
-        cards = cards.child(
-            el().w_full()
-                .padding(10.0)
-                .radius(8.0)
-                .fill(theme::SURFACE)
-                .border(1.0, theme::BORDER)
-                .child(
-                    text("Observation is paused.")
-                        .font(theme::FONT_CAPTION)
-                        .color(theme::TEXT_SECONDARY),
-                ),
-        );
-    } else if visible.is_empty() {
-        cards = cards.child(
-            el().w_full()
-                .padding(10.0)
-                .radius(8.0)
-                .fill(theme::SURFACE)
-                .border(1.0, theme::BORDER)
-                .child(
-                    text(if s.draft.trim().is_empty() {
-                        "Type a prompt to see precision suggestions."
-                    } else {
-                        "Prompt looks sharp — no vague phrases detected."
-                    })
-                    .font(theme::FONT_CAPTION)
-                    .color(if s.draft.trim().is_empty() {
-                        theme::TEXT_SECONDARY
-                    } else {
-                        theme::EMERALD
-                    }),
-                ),
-        );
-    } else {
-        for (idx, sug) in visible.into_iter().take(3).enumerate() {
-            cards = cards.child(suggestion_card(
-                sug,
-                idx,
-                idx == s.selected_suggestion,
-                from_composer,
-            ));
-        }
-    }
-
-    let mut root = col()
-        .key(if from_composer {
-            "composer-overlay-panel"
-        } else {
-            "megacook-overlay-root"
-        })
+    el().key("inline-ghost-root")
         .w_full()
         .h_full()
-        .padding(10.0)
-        .gap(8.0)
-        .radius(12.0)
-        .fill(theme::OVERLAY_BG)
-        .border(1.0, theme::BORDER_STRONG)
-        .child(header);
-
-    if let Some(strip) = ctx_strip {
-        root = root.child(strip);
-    }
-
-    root = root.child(cards);
-
-    if let Some(ref toast) = s.status_toast {
-        root = root.child(
-            text(toast.clone())
-                .font(theme::FONT_CAPTION)
-                .color(theme::EMERALD),
-        );
-    }
-
-    let footer_hint = if from_composer {
-        "Click Accept to rewrite the Composer draft."
-    } else {
-        "Accept applies only if the same input field is still active."
-    };
-
-    root.child(
-        row()
-            .w_full()
-            .center_y()
-            .child(
-                text(if from_composer {
-                    footer_hint.to_string()
-                } else {
-                    format!(
-                        "{} Accept · {} Dismiss · {} +Vocab",
-                        shortcut_label("accept"),
-                        shortcut_label("dismiss"),
-                        shortcut_label("add")
-                    )
-                })
-                .font(theme::FONT_CAPTION)
-                .color(theme::TEXT_MUTED),
-            ),
-    )
+        .px(tokens::SPACE_12)
+        .py(tokens::SPACE_8)
+        .fill(tokens::TRANSPARENT)
+        .center_y()
+        .child(ghost_row)
 }
 
-fn suggestion_card(sug: Suggestion, idx: usize, selected: bool, from_composer: bool) -> El {
-    let sug_id_accept = sug.id.clone();
-    let sug_id_dismiss = sug.id.clone();
-    let sug_for_add = sug.clone();
+/// 01-ghost-inline.png standalone headless scene (places the inline ghost overlay inside a
+/// dark prompt frame so headless verification clearly inspects underline, ghost ink, and Tab keycap).
+pub fn view_ghost_inline_scene(s: &AppState) -> El {
+    let Some(sug) = s.active_suggestion() else {
+        return el().w_full().h_full().fill(tokens::SURFACE_WINDOW);
+    };
+    let accept_label = s.effective_accept_keycap();
 
-    let border_col = if selected {
-        theme::AMBER.alpha(0.5)
+    let prefix = s
+        .draft
+        .get(..sug.start)
+        .unwrap_or("Before refactoring checkout.ts,
+audit it for ");
+
+    let (line1, line2_prefix) = match prefix.rsplit_once('\n') {
+        Some((before, after)) => (before, after.trim_end()),
+        None => ("", prefix.trim_end()),
+    };
+
+    let mut prompt_line = row()
+        .gap(tokens::SPACE_6)
+        .center_y()
+        .child(
+            text(line2_prefix)
+                .font(tokens::FONT_INLINE_GHOST)
+                .color(tokens::TEXT_PRIMARY),
+        )
+        .child(
+            col()
+                .gap(tokens::SPACE_2)
+                .child(
+                    text(&sug.vague_phrase)
+                        .font(tokens::FONT_INLINE_GHOST)
+                        .color(tokens::TEXT_PRIMARY),
+                )
+                .child(
+                    el().w_full()
+                        .h(tokens::UNDERLINE_THICKNESS)
+                        .fill(tokens::UNDERLINE_VAGUE),
+                ),
+        )
+        .child(
+            el().w(tokens::GHOST_CARET_W)
+                .h(tokens::GHOST_CARET_H)
+                .fill(tokens::TEXT_PRIMARY),
+        )
+        .child(
+            text(&sug.suggested_term)
+                .font(tokens::FONT_INLINE_GHOST)
+                .color(tokens::TEXT_GHOST),
+        );
+
+    if s.settings_store.settings.show_tab_keycap {
+        prompt_line = prompt_line.child(inline_keycap(accept_label));
+    }
+
+    el().key("ghost-inline-scene")
+        .w_full()
+        .h_full()
+        .fill(tokens::SURFACE_WINDOW)
+        .center()
+        .padding(tokens::SPACE_24)
+        .child(
+            col()
+                .w(tokens::STRIP_W)
+                .padding(tokens::SPACE_16)
+                .gap(tokens::SPACE_12)
+                .radius(tokens::RADIUS_CARD)
+                .fill(tokens::SURFACE_CARD)
+                .border(tokens::BORDER_HAIRLINE, tokens::BORDER_WINDOW)
+                .child(
+                    text(line1)
+                        .font(tokens::FONT_INLINE_GHOST)
+                        .color(tokens::TEXT_PRIMARY),
+                )
+                .child(prompt_line)
+                .child(
+                    row()
+                        .w_full()
+                        .pt(tokens::SPACE_4)
+                        .center_y()
+                        .child(
+                            text("Agent  checkout.ts")
+                                .font(tokens::FONT_DESCRIPTION)
+                                .color(tokens::TEXT_MUTED),
+                        )
+                        .child(el().grow(tokens::GROW_ONE))
+                        .child(keycap("↑")),
+                ),
+        )
+}
+
+/// 02-fallback-strip-and-menu.png — Compact 36pt fallback ghost strip with optional floating
+/// 248pt Raycast action menu anchored 8pt above the strip's right edge.
+pub fn view_fallback_strip_overlay(s: &AppState, sug: &Suggestion) -> El {
+    let mut stack = col()
+        .key("fallback-strip-stack")
+        .w_full()
+        .gap(tokens::MENU_GAP)
+        .items_end();
+
+    if s.action_menu_open {
+        stack = stack.child(view_action_menu(s, sug));
+    }
+
+    stack = stack.child(view_strip_bar(s, sug));
+
+    el().key("fallback-strip-root")
+        .w_full()
+        .h_full()
+        .padding(tokens::SPACE_12)
+        .fill(tokens::TRANSPARENT)
+        .justify_end()
+        .child(stack)
+}
+
+/// Headless scene wrapper for 02-fallback-strip-and-menu.png.
+pub fn view_fallback_strip_scene(s: &AppState) -> El {
+    let Some(sug) = s.active_suggestion() else {
+        return el().w_full().h_full().fill(tokens::SURFACE_WINDOW);
+    };
+
+    let mut stack = col()
+        .w(tokens::STRIP_W)
+        .gap(tokens::MENU_GAP)
+        .items_end();
+
+    if s.action_menu_open {
+        stack = stack.child(view_action_menu(s, &sug));
+    }
+    stack = stack.child(view_strip_bar(s, &sug));
+
+    el().key("fallback-strip-scene")
+        .w_full()
+        .h_full()
+        .fill(tokens::SURFACE_WINDOW)
+        .center()
+        .padding(tokens::SPACE_24)
+        .child(stack)
+}
+
+fn view_strip_bar(s: &AppState, sug: &Suggestion) -> El {
+    let accept_accel = s.effective_accept_accelerator();
+    let menu_accel = s.settings_store.settings.shortcuts.action_menu.clone();
+
+    row()
+        .key("fallback-strip-bar")
+        .w_full()
+        .h(tokens::STRIP_H)
+        .px(tokens::SPACE_12)
+        .gap(tokens::SPACE_10)
+        .radius(tokens::RADIUS_STRIP)
+        .fill(tokens::SURFACE_POPOVER)
+        .border(tokens::BORDER_HAIRLINE, tokens::BORDER_WINDOW)
+        .shadow(tokens::SHADOW_POPOVER_Y, tokens::SHADOW_POPOVER_BLUR, tokens::SHADOW_COLOR)
+        .center_y()
+        // Left: old phrase -> new term
+        .child(
+            row()
+                .grow(tokens::GROW_ONE)
+                .min_w(tokens::ZERO)
+                .gap(tokens::SPACE_8)
+                .center_y()
+                .child(
+                    text(&sug.vague_phrase)
+                        .font(tokens::FONT_SETTING_LABEL)
+                        .color(tokens::TEXT_MUTED)
+                        .truncate(),
+                )
+                .child(
+                    text("→")
+                        .font(tokens::FONT_SETTING_LABEL)
+                        .color(tokens::TEXT_MUTED),
+                )
+                .child(
+                    text(&sug.suggested_term)
+                        .font(tokens::FONT_ROW_LABEL)
+                        .color(tokens::TEXT_PRIMARY)
+                        .truncate(),
+                ),
+        )
+        // Right: Replace [Tab] | Actions [Ctrl][Alt][K]
+        .child(
+            row()
+                .key("strip-replace-btn")
+                .gap(tokens::SPACE_6)
+                .px(tokens::SPACE_6)
+                .py(tokens::SPACE_2)
+                .radius(tokens::RADIUS_KEYCAP)
+                .hover_fill(tokens::SURFACE_HOVER)
+                .center_y()
+                .child(
+                    text("Replace")
+                        .font(tokens::FONT_CATEGORY)
+                        .color(tokens::TEXT_SECONDARY),
+                )
+                .child(keycap_chord(accept_accel))
+                .on_press(|st: &mut AppState| {
+                    st.accept_top();
+                }),
+        )
+        .child(hairline_v(tokens::STRIP_DIVIDER_H))
+        .child(
+            row()
+                .key("strip-actions-btn")
+                .gap(tokens::SPACE_6)
+                .px(tokens::SPACE_6)
+                .py(tokens::SPACE_2)
+                .radius(tokens::RADIUS_KEYCAP)
+                .hover_fill(tokens::SURFACE_HOVER)
+                .center_y()
+                .child(
+                    text("Actions")
+                        .font(tokens::FONT_CATEGORY)
+                        .color(tokens::TEXT_SECONDARY),
+                )
+                .child(keycap_chord(&menu_accel))
+                .on_press(|st: &mut AppState| {
+                    st.toggle_action_menu();
+                }),
+        )
+}
+
+fn view_action_menu(s: &AppState, sug: &Suggestion) -> El {
+    let accept_accel = s.effective_accept_accelerator();
+    let add_accel = s.settings_store.settings.shortcuts.add_to_vocab.clone();
+    let dismiss_label = if s.settings_store.settings.shortcuts.escape_dismisses {
+        "esc"
     } else {
-        theme::BORDER
+        s.settings_store.settings.shortcuts.dismiss.as_str()
     };
 
-    let source_badge = match sug.source {
-        SuggestionSource::Offline => ("Vocab", theme::AMBER, theme::AMBER_SOFT),
-        SuggestionSource::Ai => ("AI", theme::SKY, theme::SKY_SOFT),
-    };
+    let mut menu = col()
+        .key("fallback-action-menu")
+        .w(tokens::MENU_W)
+        .padding(tokens::SPACE_6)
+        .gap(tokens::SPACE_2)
+        .radius(tokens::RADIUS_CARD)
+        .fill(tokens::SURFACE_POPOVER)
+        .border(tokens::BORDER_HAIRLINE, tokens::BORDER_WINDOW)
+        .shadow(tokens::SHADOW_POPOVER_Y, tokens::SHADOW_POPOVER_BLUR, tokens::SHADOW_COLOR);
 
-    // Clean phrase pills — no literal backticks!
-    let top_row = row()
-        .w_full()
-        .center_y()
-        .gap(6.0)
-        .child(
-            el().px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(theme::CORAL.alpha(0.12))
-                .child(
-                    text(sug.vague_phrase.clone())
-                        .font(theme::FONT_CAPTION)
-                        .color(theme::CORAL),
-                ),
-        )
-        .child(
-            text("→")
-                .font(theme::FONT_CAPTION)
-                .color(theme::TEXT_MUTED),
-        )
-        .child(
-            el().px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(theme::AMBER_SOFT)
-                .child(
-                    text(sug.suggested_term.clone())
-                        .font(theme::FONT_LABEL)
-                        .color(theme::AMBER),
-                ),
-        )
-        .child(spacer())
-        .child(
-            el().px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(source_badge.2)
-                .child(
-                    text(source_badge.0)
-                        .font(theme::FONT_CAPTION)
-                        .color(source_badge.1),
-                ),
-        );
+    if !sug.reason.trim().is_empty() {
+        menu = menu
+            .child(
+                el().w_full()
+                    .px(tokens::SPACE_8)
+                    .py(tokens::SPACE_6)
+                    .child(
+                        text(&sug.reason)
+                            .font(tokens::FONT_DESCRIPTION)
+                            .color(tokens::TEXT_MUTED)
+                            .w_full()
+                            .wrap(),
+                    ),
+            )
+            .child(hairline_h());
+    }
 
-    let key_prefix = if from_composer { "comp" } else { "ovl" };
-    let mut actions = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(
-            el().key(format!("{key_prefix}-accept-{idx}"))
-                .px(9.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(theme::EMERALD_SOFT)
-                .border(1.0, theme::EMERALD.alpha(0.45))
-                .child(
-                    text("Accept")
-                        .font(theme::FONT_CAPTION)
-                        .color(theme::EMERALD),
-                )
-                .on_press(move |s: &mut AppState| {
-                    s.accept_suggestion_from(&sug_id_accept, from_composer);
-                }),
+    // Row 0: Replace
+    menu = menu.child(
+        action_menu_row(
+            "menu-replace",
+            "✓",
+            "Replace",
+            accept_accel,
+            s.action_menu_selected == 0,
         )
-        .child(
-            el().key(format!("{key_prefix}-dismiss-{idx}"))
-                .px(7.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(theme::SURFACE_RAISED)
-                .border(1.0, theme::BORDER)
-                .child(
-                    text("Dismiss")
-                        .font(theme::FONT_CAPTION)
-                        .color(theme::TEXT_SECONDARY),
-                )
-                .on_press(move |s: &mut AppState| {
-                    s.dismiss_suggestion(&sug_id_dismiss);
-                }),
-        );
+        .on_press(|st: &mut AppState| {
+            st.action_menu_open = false;
+            st.accept_top();
+        }),
+    );
 
+    // Row 1: Add to vocab (shown for novel AI-proposed terms)
     if sug.is_new_term {
-        actions = actions.child(
-            el().key(format!("{key_prefix}-add-vocab-{idx}"))
-                .px(8.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(theme::SKY_SOFT)
-                .border(1.0, theme::SKY.alpha(0.45))
-                .child(
-                    text("+ Add to vocab")
-                        .font(theme::FONT_CAPTION)
-                        .color(theme::SKY),
-                )
-                .on_press(move |s: &mut AppState| {
-                    s.add_suggested_term_to_vocab(&sug_for_add);
-                }),
+        menu = menu.child(
+            action_menu_row(
+                "menu-add-vocab",
+                "+",
+                "Add to vocab",
+                &add_accel,
+                s.action_menu_selected == 1,
+            )
+            .on_press(|st: &mut AppState| {
+                st.action_menu_open = false;
+                st.add_top_to_vocab();
+            }),
         );
     }
 
-    col()
-        .key(format!("{key_prefix}-card-{idx}"))
-        .w_full()
-        .padding(8.0)
-        .gap(5.0)
-        .radius(8.0)
-        .fill(theme::SURFACE)
-        .border(1.0, border_col)
-        .child(top_row)
-        .child(
-            text(sug.reason)
-                .font(theme::FONT_CAPTION)
-                .color(theme::TEXT_SECONDARY)
-                .w_full()
-                .wrap(),
+    // Last row: Dismiss
+    let dismiss_idx = if sug.is_new_term { 2 } else { 1 };
+    menu = menu.child(
+        action_menu_row(
+            "menu-dismiss",
+            "×",
+            "Dismiss",
+            dismiss_label,
+            s.action_menu_selected == dismiss_idx,
         )
-        .child(actions)
+        .on_press(|st: &mut AppState| {
+            st.action_menu_open = false;
+            st.dismiss_top();
+        }),
+    );
+
+    menu
+}
+
+fn action_menu_row(
+    key: &'static str,
+    glyph: &str,
+    label: &str,
+    accel: &str,
+    selected: bool,
+) -> El {
+    let bg = if selected {
+        tokens::SURFACE_SELECTED
+    } else {
+        tokens::TRANSPARENT
+    };
+    let fg = if selected {
+        tokens::TEXT_PRIMARY
+    } else {
+        tokens::TEXT_SECONDARY
+    };
+
+    row()
+        .key(key)
+        .w_full()
+        .h(tokens::MENU_ROW_H)
+        .px(tokens::SPACE_8)
+        .gap(tokens::SPACE_8)
+        .radius(tokens::RADIUS_MENU_ROW)
+        .fill(bg)
+        .hover_fill(tokens::SURFACE_SELECTED)
+        .center_y()
+        .child(
+            el().w(tokens::MENU_ICON_W)
+                .center()
+                .child(text(glyph).font(tokens::FONT_SETTING_LABEL).color(fg)),
+        )
+        .child(
+            text(label)
+                .font(tokens::FONT_ROW_LABEL)
+                .color(fg)
+                .grow(tokens::GROW_ONE),
+        )
+        .child(keycap_chord(accel))
 }

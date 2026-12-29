@@ -2,7 +2,9 @@
 
 pub mod adapters;
 pub mod analyzer;
+pub mod config;
 pub mod context;
+pub mod doctor;
 pub mod platform;
 pub mod ui;
 pub mod vocab;

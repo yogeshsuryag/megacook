@@ -213,6 +213,28 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
             height: h as f32,
         });
 
+    let caret_bounds = text_proxy
+        .get_property::<i32>("CaretOffset")
+        .ok()
+        .and_then(|offset| {
+            let probe_offset = offset.saturating_sub(1).max(0);
+            text_proxy
+                .call::<_, _, (i32, i32, i32, i32)>("GetCharacterExtents", &(probe_offset, 0u32))
+                .ok()
+        })
+        .and_then(|(x, y, w, h)| {
+            if w > 0 && h > 0 {
+                Some(ScreenRect {
+                    x: (x + w) as f32,
+                    y: y as f32,
+                    width: w as f32,
+                    height: h as f32,
+                })
+            } else {
+                None
+            }
+        });
+
     let can_replace = ifaces.iter().any(|i| i == ATSPI_EDITABLE_TEXT);
 
     Some(FocusedDraft {
@@ -221,6 +243,7 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
         window_title: win.window_title,
         text,
         anchor,
+        caret_bounds,
         can_replace_in_place: can_replace,
     })
 }
@@ -295,4 +318,16 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     }
     let _ = child.wait();
     Ok(())
+}
+
+pub fn probe_accessibility_status() -> (bool, String) {
+    if connect_atspi().is_some() {
+        (true, "AT-SPI2 accessibility bus reachable".to_string())
+    } else {
+        (
+            false,
+            "AT-SPI2 bus unreachable (start at-spi-bus-launcher or set ACCESSIBILITY_ENABLED=1)"
+                .to_string(),
+        )
+    }
 }

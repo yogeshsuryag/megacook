@@ -1,722 +1,636 @@
-//! Main megacook desktop window:
-//! - Vocabulary browser with live search, category filters, and inline Add/Edit/Delete
-//! - Agents & Hooks status dashboard with one-click Install / Uninstall and Hyprland bind guide
-//! - Native Composer with a real editable text input, live offline + AI suggestions, and one-click Apply.
+//! 03-vocab-launcher.png — Raycast-style Vocabulary Launcher window.
+//! 820 x 520pt, 18pt outer radius, 56pt search header, 348pt split list (38pt rows),
+//! roomy right detail pane, and 50pt footer with floating action pill.
 
-use crate::adapters::{detect_all_status, install_agent, uninstall_agent};
-use crate::ui::overlay::view_overlay_embedded;
-use crate::ui::{ActiveTab, AppState, VocabFilter, theme};
-use crate::vocab::{Category, Term};
-use rune::{Cx, El, col, el, row, spacer, text, text_input};
+use super::components::{brand_mark, hairline_h, hairline_v, keycap, keycap_chord};
+use super::{AppState, MainView, tokens};
+use crate::vocab::Term;
+use rune::el::{col, el, row, text, text_input};
+use rune::El;
 
-pub fn view_main_window(s: &AppState, cx: &mut Cx<AppState>) -> El {
-    let top_bar = row()
-        .w_full()
-        .h(52.0)
-        .px(18.0)
-        .gap(12.0)
-        .center_y()
-        .fill(theme::SURFACE)
-        .border(1.0, theme::BORDER)
-        .child(text("megacook").font(theme::FONT_TITLE).color(theme::AMBER))
-        .child(
-            el().px(8.0)
-                .py(2.0)
-                .radius(99.0)
-                .fill(theme::AMBER_SOFT)
-                .child(
-                    text(format!("{} terms", s.vocab.terms().len()))
-                        .font(theme::FONT_CAPTION)
-                        .color(theme::AMBER),
-                ),
-        )
-        .child(spacer())
-        .child(tab_button("Vocabulary", ActiveTab::Vocabulary, s.active_tab))
-        .child(tab_button("Agents & Hooks", ActiveTab::Agents, s.active_tab))
-        .child(tab_button("Composer", ActiveTab::Composer, s.active_tab))
-        .child(
-            el().key("main-ai-btn")
-                .px(10.0)
-                .py(5.0)
-                .radius(6.0)
-                .fill(if s.ai_enabled {
-                    theme::SKY_SOFT
-                } else {
-                    theme::SURFACE_RAISED
-                })
-                .border(
-                    1.0,
-                    if s.ai_enabled {
-                        theme::SKY.alpha(0.45)
-                    } else {
-                        theme::BORDER
-                    },
-                )
-                .child(
-                    text(if s.ai_enabled { "AI On" } else { "AI Off" })
-                        .font(theme::FONT_CAPTION)
-                        .color(if s.ai_enabled {
-                            theme::SKY
-                        } else {
-                            theme::TEXT_MUTED
-                        }),
-                )
-                .on_press(|s: &mut AppState| {
-                    s.toggle_ai();
-                }),
-        )
-        .child(
-            el().key("main-pause-btn")
-                .px(10.0)
-                .py(5.0)
-                .radius(6.0)
-                .fill(if s.privacy.observing {
-                    theme::EMERALD_SOFT
-                } else {
-                    theme::SURFACE_RAISED
-                })
-                .border(
-                    1.0,
-                    if s.privacy.observing {
-                        theme::EMERALD.alpha(0.45)
-                    } else {
-                        theme::BORDER
-                    },
-                )
-                .child(
-                    text(if s.privacy.observing {
-                        "Observing"
-                    } else {
-                        "Paused"
-                    })
-                    .font(theme::FONT_CAPTION)
-                    .color(if s.privacy.observing {
-                        theme::EMERALD
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }),
-                )
-                .on_press(|s: &mut AppState| {
-                    s.toggle_observing();
-                }),
-        );
+pub fn view_vocab_launcher(s: &AppState) -> El {
+    let filtered = s.filtered_vocab_terms();
+    let selected_idx = s
+        .selected_vocab_index
+        .min(filtered.len().saturating_sub(1));
+    let selected_term = filtered.get(selected_idx).cloned();
 
-    let body = match s.active_tab {
-        ActiveTab::Vocabulary => view_vocab_tab(s),
-        ActiveTab::Agents => view_agents_tab(s),
-        ActiveTab::Composer => view_composer_tab(s, cx),
-    };
-
-    let mut root = col()
-        .key("megacook-main-root")
+    let mut shell = col()
+        .key("vocab-launcher-root")
         .w_full()
         .h_full()
-        .fill(theme::BG)
-        .child(top_bar)
-        .child(el().w_full().grow(1.0).padding(18.0).child(body));
-
-    if let Some(ref toast) = s.status_toast {
-        root = root.child(
+        .fill(tokens::SURFACE_LAUNCHER)
+        .border(tokens::BORDER_HAIRLINE, tokens::BORDER_WINDOW)
+        .radius(tokens::RADIUS_WINDOW)
+        // 1. Search header (56pt)
+        .child(view_search_header(s))
+        .child(hairline_h())
+        // 2. Split body: 348pt left list + right detail pane
+        .child(
             row()
                 .w_full()
-                .px(18.0)
-                .py(8.0)
-                .fill(theme::SURFACE)
-                .border(1.0, theme::BORDER)
+                .grow(tokens::GROW_ONE)
+                .min_h(tokens::ZERO)
+                .child(view_vocab_list(&filtered, selected_idx))
                 .child(
-                    text(toast.clone())
-                        .font(theme::FONT_CAPTION)
-                        .color(theme::EMERALD),
+                    el().w(tokens::BORDER_HAIRLINE)
+                        .h_full()
+                        .fill(tokens::BORDER_SUBTLE),
+                )
+                .child(view_detail_pane(s, selected_term.as_ref())),
+        )
+        .child(hairline_h())
+        // 3. Bottom footer (50pt)
+        .child(view_footer(s, selected_term.as_ref()));
+
+    if s.vocab_actions_open {
+        shell = shell.child(view_vocab_actions_bar(s, selected_term.as_ref()));
+    }
+
+    shell
+}
+
+fn view_search_header(s: &AppState) -> El {
+    row()
+        .key("vocab-search-header")
+        .w_full()
+        .h(tokens::LAUNCHER_SEARCH_H)
+        .px(tokens::SPACE_20)
+        .gap(tokens::SPACE_12)
+        .center_y()
+        .child(
+            el().w(tokens::SETTINGS_NAV_ICON_SIZE)
+                .h(tokens::SETTINGS_NAV_ICON_SIZE)
+                .radius(tokens::RADIUS_KEYCAP)
+                .fill(tokens::SURFACE_ICON_CHIP)
+                .border(tokens::BORDER_HAIRLINE, tokens::BORDER_KEYCAP)
+                .center()
+                .child(
+                    text(">_")
+                        .font(tokens::FONT_KEYCAP_INLINE)
+                        .color(tokens::TEXT_SECONDARY),
+                ),
+        )
+        .child(
+            el().grow(tokens::GROW_ONE)
+                .min_w(tokens::ZERO)
+                .child(
+                    text_input(&s.search_edit, tokens::FONT_SEARCH_INPUT)
+                        .key("vocab-search-input")
+                        .label("Search vocabulary")
+                        .single_line()
+                        .w_full()
+                        .color(tokens::TEXT_PRIMARY)
+                        .placeholder("Search vocabulary...", tokens::TEXT_MUTED)
+                        .on_edit(|st: &mut AppState| &mut st.search_edit),
+                ),
+        )
+        .child(
+            row()
+                .key("vocab-new-term-btn")
+                .gap(tokens::SPACE_8)
+                .px(tokens::SPACE_8)
+                .py(tokens::SPACE_4)
+                .radius(tokens::RADIUS_ROW)
+                .hover_fill(tokens::SURFACE_HOVER)
+                .center_y()
+                .child(
+                    text("New Term")
+                        .font(tokens::FONT_CATEGORY)
+                        .color(tokens::TEXT_MUTED),
+                )
+                .child(keycap_chord("ctrl+n"))
+                .on_press(|st: &mut AppState| {
+                    st.open_new_vocab_form();
+                }),
+        )
+}
+
+fn view_vocab_list(terms: &[Term], selected_idx: usize) -> El {
+    let mut items = col()
+        .key("vocab-list-items")
+        .w_full()
+        .px(tokens::SPACE_8)
+        .pb(tokens::SPACE_12)
+        .gap(tokens::SPACE_2);
+
+    if terms.is_empty() {
+        items = items.child(
+            el().w_full()
+                .px(tokens::SPACE_12)
+                .py(tokens::SPACE_16)
+                .child(
+                    text("No matching terms")
+                        .font(tokens::FONT_CATEGORY)
+                        .color(tokens::TEXT_MUTED),
                 ),
         );
+    } else {
+        for (idx, term) in terms.iter().enumerate() {
+            let is_selected = idx == selected_idx;
+            let row_bg = if is_selected {
+                tokens::SURFACE_SELECTED
+            } else {
+                tokens::TRANSPARENT
+            };
+            let title_color = if is_selected {
+                tokens::TEXT_PRIMARY
+            } else {
+                tokens::TEXT_SECONDARY
+            };
+
+            items = items.child(
+                row()
+                    .key(format!("vocab-row-{}", term.id))
+                    .w_full()
+                    .h(tokens::LAUNCHER_ROW_H)
+                    .px(tokens::SPACE_12)
+                    .gap(tokens::SPACE_8)
+                    .radius(tokens::RADIUS_ROW)
+                    .fill(row_bg)
+                    .hover_fill(tokens::SURFACE_HOVER)
+                    .center_y()
+                    .child(
+                        text(&term.term)
+                            .font(tokens::FONT_ROW_LABEL)
+                            .color(title_color)
+                            .grow(tokens::GROW_ONE)
+                            .min_w(tokens::ZERO)
+                            .truncate(),
+                    )
+                    .child(
+                        text(term.category.label())
+                            .font(tokens::FONT_CATEGORY)
+                            .color(tokens::TEXT_MUTED),
+                    )
+                    .on_press(move |st: &mut AppState| {
+                        st.selected_vocab_index = idx;
+                        st.show_vocab_form = false;
+                        st.vocab_actions_open = false;
+                    }),
+            );
+        }
     }
 
-    root
-}
-
-fn tab_button(label: &str, tab: ActiveTab, current: ActiveTab) -> El {
-    let active = tab == current;
-    el().key(format!("tab-{label}"))
-        .px(12.0)
-        .py(6.0)
-        .radius(6.0)
-        .fill(if active {
-            theme::SURFACE_RAISED
-        } else {
-            theme::BG.alpha(0.0)
-        })
-        .border(
-            1.0,
-            if active {
-                theme::BORDER_STRONG
-            } else {
-                theme::BG.alpha(0.0)
-            },
-        )
+    col()
+        .key("vocab-list-pane")
+        .w(tokens::LAUNCHER_LIST_W)
+        .h_full()
         .child(
-            text(label)
-                .font(theme::FONT_LABEL)
-                .color(if active {
-                    theme::TEXT
-                } else {
-                    theme::TEXT_SECONDARY
-                }),
-        )
-        .on_press(move |s: &mut AppState| {
-            s.active_tab = tab;
-        })
-}
-
-fn filter_pill(label: &str, filter: VocabFilter, current: VocabFilter) -> El {
-    let active = filter == current;
-    el().key(format!("filter-{label}"))
-        .px(10.0)
-        .py(5.0)
-        .radius(99.0)
-        .fill(if active {
-            theme::AMBER_SOFT
-        } else {
-            theme::SURFACE
-        })
-        .border(
-            1.0,
-            if active {
-                theme::AMBER.alpha(0.5)
-            } else {
-                theme::BORDER
-            },
-        )
-        .child(
-            text(label)
-                .font(theme::FONT_CAPTION)
-                .color(if active {
-                    theme::AMBER
-                } else {
-                    theme::TEXT_SECONDARY
-                }),
-        )
-        .on_press(move |s: &mut AppState| {
-            s.vocab_filter = filter;
-        })
-}
-
-fn view_vocab_tab(s: &AppState) -> El {
-    let cat = match s.vocab_filter {
-        VocabFilter::All => None,
-        VocabFilter::Engineering => Some(Category::Engineering),
-        VocabFilter::GameDesign => Some(Category::GameDesign),
-        VocabFilter::Custom => Some(Category::Custom),
-    };
-    let filtered: Vec<Term> = s
-        .vocab
-        .filter(&s.search_edit.text, cat.as_ref())
-        .into_iter()
-        .cloned()
-        .collect();
-
-    let search_box = el()
-        .w(210.0)
-        .px(10.0)
-        .py(5.0)
-        .radius(6.0)
-        .fill(theme::SURFACE)
-        .border(1.0, theme::BORDER)
-        .child(
-            text_input(&s.search_edit, theme::FONT_CAPTION)
-                .key("vocab-search-input")
-                .label("Search vocabulary")
-                .single_line()
-                .w_full()
-                .color(theme::TEXT)
-                .placeholder("Search terms...", theme::TEXT_MUTED)
-                .on_edit(|s: &mut AppState| &mut s.search_edit),
-        );
-
-    let filters = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(filter_pill("All (43+)", VocabFilter::All, s.vocab_filter))
-        .child(filter_pill(
-            "Engineering (16)",
-            VocabFilter::Engineering,
-            s.vocab_filter,
-        ))
-        .child(filter_pill(
-            "Game Design (27)",
-            VocabFilter::GameDesign,
-            s.vocab_filter,
-        ))
-        .child(filter_pill("Custom / AI", VocabFilter::Custom, s.vocab_filter))
-        .child(spacer())
-        .child(search_box)
-        .child(
-            el().key("vocab-new-btn")
-                .px(10.0)
-                .py(5.0)
-                .radius(6.0)
-                .fill(theme::AMBER_SOFT)
-                .border(1.0, theme::AMBER.alpha(0.45))
+            el().w_full()
+                .px(tokens::SPACE_16)
+                .pt(tokens::SPACE_14)
+                .pb(tokens::SPACE_8)
                 .child(
-                    text("+ New Term")
-                        .font(theme::FONT_CAPTION)
-                        .color(theme::AMBER),
-                )
-                .on_press(|s: &mut AppState| {
-                    s.open_new_vocab_form();
-                }),
-        );
+                    text("Vocabulary")
+                        .font(tokens::FONT_SECTION_LABEL)
+                        .color(tokens::TEXT_MUTED),
+                ),
+        )
+        .child(
+            items
+                .grow(tokens::GROW_ONE)
+                .min_h(tokens::ZERO)
+                .scroll(rune::ScrollSpec::default()),
+        )
+}
 
-    let mut page = col().w_full().h_full().gap(12.0).child(filters);
-
+fn view_detail_pane(s: &AppState, term: Option<&Term>) -> El {
     if s.show_vocab_form {
-        page = page.child(view_vocab_form(s));
+        return view_vocab_form(s);
     }
 
-    let mut list = col().w_full().gap(8.0);
-    for (idx, term) in filtered.into_iter().take(12).enumerate() {
-        let cat_color = match term.category {
-            Category::Engineering => theme::AMBER,
-            Category::GameDesign => theme::SKY,
-            Category::Custom => theme::EMERALD,
-        };
-        let replaces = if term.replaces.is_empty() {
-            String::new()
-        } else {
-            format!("Replaces: {}", term.replaces.join(", "))
-        };
-        let term_for_edit = term.clone();
-        let id_for_del = term.id.clone();
+    let Some(term) = term else {
+        return el()
+            .grow(tokens::GROW_ONE)
+            .h_full()
+            .center()
+            .child(
+                text("Select a term to inspect its meaning and examples.")
+                    .font(tokens::FONT_CATEGORY)
+                    .color(tokens::TEXT_MUTED),
+            );
+    };
 
-        list = list.child(
+    let source_label = if term.builtin {
+        format!("{} · Poteto 43", term.category.label())
+    } else {
+        format!("{} · Personal", term.category.label())
+    };
+
+    let replaces_text = if term.replaces.is_empty() {
+        "No automatic trigger phrases yet".to_string()
+    } else {
+        term.replaces.join(", ")
+    };
+
+    let mut content = col()
+        .key("vocab-detail-pane")
+        .grow(tokens::GROW_ONE)
+        .min_w(tokens::ZERO)
+        .h_full()
+        .px(tokens::SPACE_28)
+        .py(tokens::SPACE_24)
+        .gap(tokens::SPACE_16)
+        .child(
             col()
-                .key(format!("vocab-row-{idx}"))
                 .w_full()
-                .padding(11.0)
-                .gap(4.0)
-                .radius(9.0)
-                .fill(theme::SURFACE)
-                .border(1.0, theme::BORDER)
+                .gap(tokens::SPACE_4)
                 .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(8.0)
-                        .child(
-                            text(term.term.clone())
-                                .font(theme::FONT_LABEL)
-                                .color(theme::TEXT),
-                        )
-                        .child(
-                            el().px(7.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .fill(cat_color.alpha(0.14))
-                                .child(
-                                    text(term.category.label())
-                                        .font(theme::FONT_CAPTION)
-                                        .color(cat_color),
-                                ),
-                        )
-                        .child(spacer())
-                        .child(
-                            el().key(format!("vocab-edit-{idx}"))
-                                .px(7.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .fill(theme::SURFACE_RAISED)
-                                .border(1.0, theme::BORDER)
-                                .child(
-                                    text("Edit")
-                                        .font(theme::FONT_CAPTION)
-                                        .color(theme::TEXT_SECONDARY),
-                                )
-                                .on_press(move |s: &mut AppState| {
-                                    s.open_edit_vocab_form(&term_for_edit);
-                                }),
-                        )
-                        .child(
-                            el().key(format!("vocab-del-{idx}"))
-                                .px(7.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .fill(theme::SURFACE_RAISED)
-                                .border(1.0, theme::BORDER)
-                                .child(
-                                    text("Delete")
-                                        .font(theme::FONT_CAPTION)
-                                        .color(theme::CORAL),
-                                )
-                                .on_press(move |s: &mut AppState| {
-                                    s.delete_vocab_term(&id_for_del);
-                                }),
-                        ),
+                    text(&term.term)
+                        .font(tokens::FONT_DETAIL_TITLE)
+                        .color(tokens::TEXT_PRIMARY),
                 )
                 .child(
-                    text(term.meaning)
-                        .font(theme::FONT_BODY)
-                        .color(theme::TEXT_SECONDARY)
+                    text(source_label)
+                        .font(tokens::FONT_CATEGORY)
+                        .color(tokens::TEXT_MUTED),
+                ),
+        )
+        .child(
+            text(&term.meaning)
+                .font(tokens::FONT_BODY)
+                .color(tokens::TEXT_SECONDARY)
+                .w_full()
+                .wrap(),
+        )
+        .child(hairline_h())
+        .child(
+            col()
+                .w_full()
+                .gap(tokens::SPACE_6)
+                .child(
+                    text("Replaces")
+                        .font(tokens::FONT_SECTION_LABEL)
+                        .color(tokens::TEXT_MUTED),
+                )
+                .child(
+                    text(replaces_text)
+                        .font(tokens::FONT_BODY)
+                        .color(tokens::TEXT_SECONDARY)
                         .w_full()
                         .wrap(),
-                )
-                .child(
-                    text(replaces)
-                        .font(theme::FONT_CAPTION)
-                        .color(theme::TEXT_MUTED),
                 ),
+        );
+
+    if !term.example_before.trim().is_empty() || !term.example_after.trim().is_empty() {
+        let mut ex_col = col().w_full().gap(tokens::SPACE_6).child(
+            text("Example")
+                .font(tokens::FONT_SECTION_LABEL)
+                .color(tokens::TEXT_MUTED),
+        );
+        if !term.example_before.trim().is_empty() {
+            ex_col = ex_col.child(
+                text(&term.example_before)
+                    .font(tokens::FONT_BODY)
+                    .color(tokens::TEXT_MUTED)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        if !term.example_after.trim().is_empty() {
+            ex_col = ex_col.child(
+                text(&term.example_after)
+                    .font(tokens::FONT_BODY)
+                    .color(tokens::TEXT_PRIMARY)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        content = content.child(hairline_h()).child(ex_col);
+    }
+
+    if let Some(ref toast) = s.status_toast {
+        content = content.child(el().grow(tokens::GROW_ONE)).child(
+            text(toast)
+                .font(tokens::FONT_DESCRIPTION)
+                .color(tokens::TEXT_MUTED),
         );
     }
 
-    page.child(list)
+    content
 }
 
 fn view_vocab_form(s: &AppState) -> El {
-    let title = if s.editing_term_id.is_some() {
-        "Edit vocabulary term"
+    let heading = if s.editing_term_id.is_some() {
+        "Edit Term"
     } else {
-        "Add new vocabulary term"
+        "New Term"
     };
 
     col()
-        .key("vocab-form")
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .radius(10.0)
-        .fill(theme::SURFACE_RAISED)
-        .border(1.0, theme::AMBER.alpha(0.45))
-        .child(text(title).font(theme::FONT_LABEL).color(theme::AMBER))
+        .key("vocab-form-pane")
+        .grow(tokens::GROW_ONE)
+        .min_w(tokens::ZERO)
+        .h_full()
+        .px(tokens::SPACE_28)
+        .py(tokens::SPACE_24)
+        .gap(tokens::SPACE_14)
         .child(
-            row()
+            text(heading)
+                .font(tokens::FONT_DETAIL_TITLE)
+                .color(tokens::TEXT_PRIMARY),
+        )
+        .child(
+            col()
                 .w_full()
-                .gap(8.0)
+                .gap(tokens::SPACE_6)
                 .child(
-                    el().w(220.0)
-                        .px(8.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(theme::SURFACE)
-                        .border(1.0, theme::BORDER)
+                    text("Term")
+                        .font(tokens::FONT_SECTION_LABEL)
+                        .color(tokens::TEXT_MUTED),
+                )
+                .child(
+                    el().w_full()
+                        .px(tokens::SPACE_12)
+                        .py(tokens::SPACE_8)
+                        .radius(tokens::RADIUS_ROW)
+                        .fill(tokens::SURFACE_INPUT)
+                        .border(tokens::BORDER_HAIRLINE, tokens::BORDER_SUBTLE)
                         .child(
-                            text_input(&s.vocab_term_edit, theme::FONT_BODY)
-                                .key("vocab-term-field")
+                            text_input(&s.vocab_term_edit, tokens::FONT_BODY)
+                                .key("vocab-form-term")
                                 .label("Term")
                                 .single_line()
                                 .w_full()
-                                .color(theme::TEXT)
-                                .placeholder("Term (e.g. global illumination)", theme::TEXT_MUTED)
-                                .on_edit(|s: &mut AppState| &mut s.vocab_term_edit),
-                        ),
-                )
-                .child(
-                    el().grow(1.0)
-                        .px(8.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(theme::SURFACE)
-                        .border(1.0, theme::BORDER)
-                        .child(
-                            text_input(&s.vocab_replaces_edit, theme::FONT_BODY)
-                                .key("vocab-replaces-field")
-                                .label("Vague phrases replaced")
-                                .single_line()
-                                .w_full()
-                                .color(theme::TEXT)
-                                .placeholder(
-                                    "Replaces (comma-separated, e.g. bounced lighting, soft light)",
-                                    theme::TEXT_MUTED,
-                                )
-                                .on_edit(|s: &mut AppState| &mut s.vocab_replaces_edit),
+                                .color(tokens::TEXT_PRIMARY)
+                                .placeholder("e.g. idempotency", tokens::TEXT_MUTED)
+                                .on_edit(|st: &mut AppState| &mut st.vocab_term_edit),
                         ),
                 ),
         )
         .child(
-            el().w_full()
-                .px(8.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(theme::SURFACE)
-                .border(1.0, theme::BORDER)
+            col()
+                .w_full()
+                .gap(tokens::SPACE_6)
                 .child(
-                    text_input(&s.vocab_meaning_edit, theme::FONT_BODY)
-                        .key("vocab-meaning-field")
-                        .label("Meaning")
-                        .single_line()
-                        .w_full()
-                        .color(theme::TEXT)
-                        .placeholder("Meaning / why this term sharpens prompts", theme::TEXT_MUTED)
-                        .on_edit(|s: &mut AppState| &mut s.vocab_meaning_edit),
+                    text("Meaning")
+                        .font(tokens::FONT_SECTION_LABEL)
+                        .color(tokens::TEXT_MUTED),
+                )
+                .child(
+                    el().w_full()
+                        .px(tokens::SPACE_12)
+                        .py(tokens::SPACE_8)
+                        .radius(tokens::RADIUS_ROW)
+                        .fill(tokens::SURFACE_INPUT)
+                        .border(tokens::BORDER_HAIRLINE, tokens::BORDER_SUBTLE)
+                        .child(
+                            text_input(&s.vocab_meaning_edit, tokens::FONT_BODY)
+                                .key("vocab-form-meaning")
+                                .label("Meaning")
+                                .single_line()
+                                .w_full()
+                                .color(tokens::TEXT_PRIMARY)
+                                .placeholder("What this term instructs the coding agent to do", tokens::TEXT_MUTED)
+                                .on_edit(|st: &mut AppState| &mut st.vocab_meaning_edit),
+                        ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(tokens::SPACE_6)
+                .child(
+                    text("Replaces (comma-separated vague phrases)")
+                        .font(tokens::FONT_SECTION_LABEL)
+                        .color(tokens::TEXT_MUTED),
+                )
+                .child(
+                    el().w_full()
+                        .px(tokens::SPACE_12)
+                        .py(tokens::SPACE_8)
+                        .radius(tokens::RADIUS_ROW)
+                        .fill(tokens::SURFACE_INPUT)
+                        .border(tokens::BORDER_HAIRLINE, tokens::BORDER_SUBTLE)
+                        .child(
+                            text_input(&s.vocab_replaces_edit, tokens::FONT_BODY)
+                                .key("vocab-form-replaces")
+                                .label("Replaces")
+                                .single_line()
+                                .w_full()
+                                .color(tokens::TEXT_PRIMARY)
+                                .placeholder("safe to run twice, don't duplicate on retry", tokens::TEXT_MUTED)
+                                .on_edit(|st: &mut AppState| &mut st.vocab_replaces_edit),
+                        ),
                 ),
         )
         .child(
             row()
-                .gap(8.0)
+                .gap(tokens::SPACE_8)
+                .pt(tokens::SPACE_8)
                 .child(
                     el().key("vocab-form-save")
-                        .px(12.0)
-                        .py(5.0)
-                        .radius(6.0)
-                        .fill(theme::EMERALD_SOFT)
-                        .border(1.0, theme::EMERALD.alpha(0.45))
+                        .px(tokens::SPACE_14)
+                        .py(tokens::SPACE_8)
+                        .radius(tokens::RADIUS_ROW)
+                        .fill(tokens::SURFACE_SELECTED)
+                        .border(tokens::BORDER_HAIRLINE, tokens::BORDER_KEYCAP)
+                        .hover_fill(tokens::SURFACE_ICON_CHIP_SELECTED)
                         .child(
                             text("Save Term")
-                                .font(theme::FONT_CAPTION)
-                                .color(theme::EMERALD),
+                                .font(tokens::FONT_SETTING_LABEL)
+                                .color(tokens::TEXT_PRIMARY),
                         )
-                        .on_press(|s: &mut AppState| {
-                            s.save_vocab_form();
+                        .on_press(|st: &mut AppState| {
+                            st.save_vocab_form();
                         }),
                 )
                 .child(
                     el().key("vocab-form-cancel")
-                        .px(10.0)
-                        .py(5.0)
-                        .radius(6.0)
-                        .fill(theme::SURFACE)
-                        .border(1.0, theme::BORDER)
+                        .px(tokens::SPACE_14)
+                        .py(tokens::SPACE_8)
+                        .radius(tokens::RADIUS_ROW)
+                        .fill(tokens::TRANSPARENT)
+                        .border(tokens::BORDER_HAIRLINE, tokens::BORDER_SUBTLE)
+                        .hover_fill(tokens::SURFACE_HOVER)
                         .child(
                             text("Cancel")
-                                .font(theme::FONT_CAPTION)
-                                .color(theme::TEXT_SECONDARY),
+                                .font(tokens::FONT_SETTING_LABEL)
+                                .color(tokens::TEXT_SECONDARY),
                         )
-                        .on_press(|s: &mut AppState| {
-                            s.show_vocab_form = false;
-                            s.editing_term_id = None;
+                        .on_press(|st: &mut AppState| {
+                            st.show_vocab_form = false;
+                            st.editing_term_id = None;
                         }),
                 ),
         )
 }
 
-fn view_agents_tab(s: &AppState) -> El {
-    let mut rows = col().w_full().gap(8.0);
-    for (idx, agent) in s.agent_statuses.iter().enumerate() {
-        let id_install = agent.id.clone();
-        let id_uninstall = agent.id.clone();
-        let badge_text = if agent.hook_configured || agent.skill_configured {
-            "Configured"
-        } else if agent.installed_on_system {
-            "Detected"
-        } else {
-            "Not detected"
-        };
-        let badge_col = if agent.hook_configured || agent.skill_configured {
-            theme::EMERALD
-        } else if agent.installed_on_system {
-            theme::AMBER
-        } else {
-            theme::TEXT_MUTED
-        };
+fn view_footer(s: &AppState, selected: Option<&Term>) -> El {
+    let menu_accel = s.settings_store.settings.shortcuts.action_menu.clone();
+    let term_to_copy = selected.map(|t| t.term.clone()).unwrap_or_default();
 
-        rows = rows.child(
+    row()
+        .key("vocab-footer")
+        .w_full()
+        .h(tokens::LAUNCHER_FOOTER_H)
+        .px(tokens::SPACE_16)
+        .center_y()
+        // Left: brand mark + megacook + quiet Settings switch
+        .child(
             row()
-                .key(format!("agent-row-{idx}"))
-                .w_full()
-                .padding(12.0)
-                .gap(12.0)
+                .gap(tokens::SPACE_10)
                 .center_y()
-                .radius(10.0)
-                .fill(theme::SURFACE)
-                .border(1.0, theme::BORDER)
+                .child(brand_mark())
                 .child(
-                    col()
-                        .gap(2.0)
-                        .grow(1.0)
-                        .child(
-                            text(agent.label.clone())
-                                .font(theme::FONT_LABEL)
-                                .color(theme::TEXT),
-                        )
-                        .child(
-                            text(format!(
-                                "Hook: {} · Skill: {}",
-                                if agent.hook_configured { "on" } else { "off" },
-                                if agent.skill_configured { "on" } else { "off" }
-                            ))
-                            .font(theme::FONT_CAPTION)
-                            .color(theme::TEXT_SECONDARY),
-                        ),
+                    text("megacook")
+                        .font(tokens::FONT_CATEGORY)
+                        .color(tokens::TEXT_MUTED),
                 )
                 .child(
-                    el().px(8.0)
-                        .py(3.0)
-                        .radius(99.0)
-                        .fill(badge_col.alpha(0.15))
-                        .child(text(badge_text).font(theme::FONT_CAPTION).color(badge_col)),
-                )
-                .child(
-                    el().key(format!("install-btn-{idx}"))
-                        .px(10.0)
-                        .py(5.0)
-                        .radius(6.0)
-                        .fill(theme::EMERALD_SOFT)
-                        .border(1.0, theme::EMERALD.alpha(0.4))
+                    el().key("vocab-open-settings-btn")
+                        .px(tokens::SPACE_8)
+                        .py(tokens::SPACE_4)
+                        .radius(tokens::RADIUS_KEYCAP)
+                        .hover_fill(tokens::SURFACE_HOVER)
                         .child(
-                            text("Install")
-                                .font(theme::FONT_CAPTION)
-                                .color(theme::EMERALD),
+                            text("Settings")
+                                .font(tokens::FONT_DESCRIPTION)
+                                .color(tokens::TEXT_MUTED),
                         )
-                        .on_press(move |s: &mut AppState| {
-                            match install_agent(&id_install, false, false) {
-                                Ok(_) => {
-                                    s.agent_statuses = detect_all_status(false);
-                                    s.status_toast =
-                                        Some(format!("Installed hook & skill for {id_install}."));
-                                }
-                                Err(e) => s.status_toast = Some(e),
+                        .on_press(|st: &mut AppState| {
+                            st.open_main_view(MainView::Settings);
+                        }),
+                ),
+        )
+        .child(el().grow(tokens::GROW_ONE))
+        // Right: floating action pill (34pt height, 999pt radius)
+        .child(
+            row()
+                .key("vocab-action-pill")
+                .h(tokens::PILL_H)
+                .pl(tokens::SPACE_14)
+                .pr(tokens::SPACE_10)
+                .gap(tokens::SPACE_10)
+                .radius(tokens::RADIUS_PILL)
+                .fill(tokens::SURFACE_PILL)
+                .border(tokens::BORDER_HAIRLINE, tokens::BORDER_KEYCAP)
+                .center_y()
+                .child(
+                    row()
+                        .key("vocab-copy-term-btn")
+                        .gap(tokens::SPACE_8)
+                        .center_y()
+                        .child(
+                            text("Copy Term")
+                                .font(tokens::FONT_SETTING_LABEL)
+                                .color(tokens::TEXT_PRIMARY),
+                        )
+                        .child(keycap("↵"))
+                        .on_press(move |st: &mut AppState| {
+                            if !term_to_copy.is_empty() {
+                                st.copy_term_to_clipboard(&term_to_copy);
                             }
                         }),
                 )
+                .child(hairline_v(tokens::STRIP_DIVIDER_H))
                 .child(
-                    el().key(format!("uninstall-btn-{idx}"))
-                        .px(10.0)
-                        .py(5.0)
-                        .radius(6.0)
-                        .fill(theme::SURFACE_RAISED)
-                        .border(1.0, theme::BORDER)
+                    row()
+                        .key("vocab-actions-btn")
+                        .gap(tokens::SPACE_6)
+                        .center_y()
                         .child(
-                            text("Remove")
-                                .font(theme::FONT_CAPTION)
-                                .color(theme::TEXT_SECONDARY),
+                            text("Actions")
+                                .font(tokens::FONT_CATEGORY)
+                                .color(tokens::TEXT_SECONDARY),
                         )
-                        .on_press(move |s: &mut AppState| {
-                            let _ = uninstall_agent(&id_uninstall, false, false);
-                            s.agent_statuses = detect_all_status(false);
-                            s.status_toast = Some(format!("Removed megacook from {id_uninstall}."));
+                        .child(keycap_chord(&menu_accel))
+                        .on_press(|st: &mut AppState| {
+                            st.vocab_actions_open = !st.vocab_actions_open;
                         }),
                 ),
+        )
+}
+
+fn view_vocab_actions_bar(s: &AppState, selected: Option<&Term>) -> El {
+    let edit_term = selected.cloned();
+    let delete_id = selected.filter(|t| !t.builtin).map(|t| t.id.clone());
+    let _ = s;
+
+    let mut bar = row()
+        .key("vocab-actions-popover")
+        .w_full()
+        .px(tokens::SPACE_16)
+        .py(tokens::SPACE_8)
+        .gap(tokens::SPACE_8)
+        .fill(tokens::SURFACE_POPOVER)
+        .border(tokens::BORDER_HAIRLINE, tokens::BORDER_SUBTLE)
+        .center_y()
+        .child(el().grow(tokens::GROW_ONE))
+        .child(
+            el().key("vocab-act-new")
+                .px(tokens::SPACE_10)
+                .py(tokens::SPACE_4)
+                .radius(tokens::RADIUS_KEYCAP)
+                .fill(tokens::SURFACE_KEYCAP)
+                .hover_fill(tokens::SURFACE_SELECTED)
+                .child(
+                    text("New Term")
+                        .font(tokens::FONT_DESCRIPTION)
+                        .color(tokens::TEXT_PRIMARY),
+                )
+                .on_press(|st: &mut AppState| {
+                    st.vocab_actions_open = false;
+                    st.open_new_vocab_form();
+                }),
+        );
+
+    if let Some(term) = edit_term {
+        bar = bar.child(
+            el().key("vocab-act-edit")
+                .px(tokens::SPACE_10)
+                .py(tokens::SPACE_4)
+                .radius(tokens::RADIUS_KEYCAP)
+                .fill(tokens::SURFACE_KEYCAP)
+                .hover_fill(tokens::SURFACE_SELECTED)
+                .child(
+                    text("Edit Term")
+                        .font(tokens::FONT_DESCRIPTION)
+                        .color(tokens::TEXT_PRIMARY),
+                )
+                .on_press(move |st: &mut AppState| {
+                    st.vocab_actions_open = false;
+                    st.open_edit_vocab_form(&term);
+                }),
         );
     }
 
-    let hyprland_card = col()
-        .w_full()
-        .padding(10.0)
-        .gap(4.0)
-        .radius(8.0)
-        .fill(theme::SURFACE)
-        .border(1.0, theme::BORDER)
-        .child(
-            text("Hyprland / Wayland Keybinds")
-                .font(theme::FONT_LABEL)
-                .color(theme::SKY),
-        )
-        .child(
-            text("bind = CTRL ALT, Return, exec, megacook accept  |  bind = CTRL ALT, BackSpace, exec, megacook dismiss")
-                .font(theme::FONT_CAPTION)
-                .color(theme::TEXT_SECONDARY)
-                .w_full()
-                .wrap(),
-        );
-
-    col()
-        .w_full()
-        .gap(12.0)
-        .child(
-            text("Install fail-open context hooks and the portable megacook SKILL.md into your coding agents.")
-                .font(theme::FONT_BODY)
-                .color(theme::TEXT_SECONDARY),
-        )
-        .child(rows)
-        .child(hyprland_card)
-}
-
-fn view_composer_tab(s: &AppState, cx: &mut Cx<AppState>) -> El {
-    let header = col()
-        .w_full()
-        .gap(4.0)
-        .child(
-            text("Native Prompt Composer")
-                .font(theme::FONT_TITLE)
-                .color(theme::TEXT),
-        )
-        .child(
-            text("Type or paste a prompt below for live offline + AI suggestions. Accepting updates this draft directly without touching other apps.")
-                .font(theme::FONT_CAPTION)
-                .color(theme::TEXT_SECONDARY)
-                .w_full()
-                .wrap(),
-        );
-
-    let draft_box = col()
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .radius(10.0)
-        .fill(theme::SURFACE)
-        .border(1.0, theme::BORDER)
-        .child(
-            text("PROMPT DRAFT")
-                .font(theme::FONT_CAPTION)
-                .color(theme::TEXT_MUTED),
-        )
-        .child(
-            el().w_full()
-                .min_h(88.0)
-                .padding(8.0)
-                .radius(6.0)
-                .fill(theme::BG)
-                .border(1.0, theme::BORDER)
+    if let Some(id) = delete_id {
+        bar = bar.child(
+            el().key("vocab-act-delete")
+                .px(tokens::SPACE_10)
+                .py(tokens::SPACE_4)
+                .radius(tokens::RADIUS_KEYCAP)
+                .fill(tokens::SURFACE_KEYCAP)
+                .hover_fill(tokens::SURFACE_SELECTED)
                 .child(
-                    text_input(&s.composer_edit, theme::FONT_BODY)
-                        .key("composer-draft-input")
-                        .label("Prompt draft")
-                        .w_full()
-                        .min_h(72.0)
-                        .color(theme::TEXT)
-                        .placeholder(
-                            "Type a rough prompt here (e.g. don't guess why it's slow, fix these confusing flags)...",
-                            theme::TEXT_MUTED,
-                        )
-                        .on_edit(|s: &mut AppState| &mut s.composer_edit)
-                        .on_input_change(|s: &mut AppState, _| {
-                            s.on_composer_changed();
-                        }),
-                ),
-        )
-        .child(
-            row()
-                .gap(8.0)
-                .child(
-                    el().key("composer-copy-btn")
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(theme::EMERALD_SOFT)
-                        .border(1.0, theme::EMERALD.alpha(0.45))
-                        .child(
-                            text("Copy Improved Prompt")
-                                .font(theme::FONT_CAPTION)
-                                .color(theme::EMERALD),
-                        )
-                        .on_press(|s: &mut AppState| {
-                            let _ = crate::platform::write_clipboard_text(&s.draft);
-                            s.status_toast =
-                                Some("Copied improved prompt to clipboard.".to_string());
-                        }),
+                    text("Delete Custom Term")
+                        .font(tokens::FONT_DESCRIPTION)
+                        .color(tokens::TEXT_SECONDARY),
                 )
-                .child(
-                    el().key("composer-clear-btn")
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(theme::SURFACE_RAISED)
-                        .border(1.0, theme::BORDER)
-                        .child(
-                            text("Clear")
-                                .font(theme::FONT_CAPTION)
-                                .color(theme::TEXT_SECONDARY),
-                        )
-                        .on_press(|s: &mut AppState| {
-                            s.composer_edit = rune::TextEdit::new("");
-                            s.on_composer_changed();
-                        }),
-                ),
+                .on_press(move |st: &mut AppState| {
+                    st.vocab_actions_open = false;
+                    st.delete_vocab_term(&id);
+                }),
         );
+    }
 
-    col()
-        .w_full()
-        .h_full()
-        .gap(12.0)
-        .child(header)
-        .child(draft_box)
-        .child(el().w_full().grow(1.0).child(view_overlay_embedded(s, cx)))
+    bar.child(
+        el().key("vocab-act-settings")
+            .px(tokens::SPACE_10)
+            .py(tokens::SPACE_4)
+            .radius(tokens::RADIUS_KEYCAP)
+            .fill(tokens::SURFACE_KEYCAP)
+            .hover_fill(tokens::SURFACE_SELECTED)
+            .child(
+                text("Open Settings")
+                    .font(tokens::FONT_DESCRIPTION)
+                    .color(tokens::TEXT_SECONDARY),
+            )
+            .on_press(|st: &mut AppState| {
+                st.vocab_actions_open = false;
+                st.open_main_view(MainView::Settings);
+            }),
+    )
 }

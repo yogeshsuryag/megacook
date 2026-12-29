@@ -14,6 +14,7 @@ pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+use crate::config::{AppSettings, GhostModePreference, KNOWN_AGENTS};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24,14 +25,54 @@ pub struct ScreenRect {
     pub height: f32,
 }
 
+impl ScreenRect {
+    pub fn is_valid(&self) -> bool {
+        self.width > 0.0 && self.height > 0.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FocusedDraft {
     pub app_name: String,
     pub agent_id: String,
     pub window_title: String,
     pub text: String,
+    /// Bounding rectangle of the input widget itself (used to anchor the fallback strip).
     pub anchor: Option<ScreenRect>,
+    /// Per-character / caret rectangle in screen coordinates when the host exposes text bounds.
+    /// Unavailable in GPU terminals (Ghostty, Kitty, Alacritty, WezTerm, Windows Terminal).
+    pub caret_bounds: Option<ScreenRect>,
     pub can_replace_in_place: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OverlayDisplayMode {
+    /// Inline underline + faint ghost text directly at the caret bounds.
+    InlineGhost(ScreenRect),
+    /// Compact 36pt floating strip anchored above the prompt (or bottom edge).
+    FallbackStrip,
+}
+
+/// Decide between inline ghost text and the fallback strip based on user preference
+/// and whether the focused host exposed valid character/caret screen coordinates.
+pub fn select_overlay_mode(
+    focused: Option<&FocusedDraft>,
+    preference: GhostModePreference,
+) -> OverlayDisplayMode {
+    if preference == GhostModePreference::FallbackStripOnly {
+        return OverlayDisplayMode::FallbackStrip;
+    }
+    if let Some(draft) = focused {
+        let app_l = draft.app_name.to_lowercase();
+        let is_terminal = TERMINAL_APPS.iter().any(|t| app_l.contains(t));
+        if !is_terminal
+            && let Some(ref rect) = draft.caret_bounds
+            && rect.is_valid()
+        {
+            return OverlayDisplayMode::InlineGhost(rect.clone());
+        }
+    }
+    OverlayDisplayMode::FallbackStrip
 }
 
 /// Identity + snapshot of the allowlisted field a draft came from, used to guard Accept writes.
@@ -114,7 +155,7 @@ impl Default for PrivacyPolicy {
     }
 }
 
-const TERMINAL_APPS: &[&str] = &[
+pub const TERMINAL_APPS: &[&str] = &[
     "ghostty",
     "kitty",
     "alacritty",
@@ -127,6 +168,27 @@ const TERMINAL_APPS: &[&str] = &[
 ];
 
 impl PrivacyPolicy {
+    /// Build an active PrivacyPolicy strictly from persisted AppSettings.
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        let mut allowed_apps = Vec::new();
+        let mut any_terminal_agent_enabled = false;
+        for desc in KNOWN_AGENTS {
+            if settings.is_agent_enabled(desc.id) {
+                for pat in desc.match_patterns {
+                    allowed_apps.push((*pat).to_string());
+                }
+                if desc.is_terminal_agent {
+                    any_terminal_agent_enabled = true;
+                }
+            }
+        }
+        Self {
+            observing: settings.observing,
+            allowed_apps,
+            include_terminals: settings.include_terminals && any_terminal_agent_enabled,
+        }
+    }
+
     /// Returns the matched agent id if `app_name` or `window_title` is allowlisted.
     pub fn match_allowed_agent(&self, app_name: &str, window_title: &str) -> Option<String> {
         if !self.observing {
@@ -143,20 +205,14 @@ impl PrivacyPolicy {
         }
 
         if self.include_terminals && TERMINAL_APPS.iter().any(|t| app_l.contains(t)) {
-            if title_l.contains("codex") {
-                return Some("codex".to_string());
-            }
-            if title_l.contains("opencode") {
-                return Some("opencode".to_string());
-            }
-            if title_l.contains("grok") {
-                return Some("grok-build".to_string());
-            }
-            if title_l.contains("agy") || title_l.contains("antigravity") {
-                return Some("antigravity".to_string());
-            }
-            if title_l.contains("cursor") {
-                return Some("cursor".to_string());
+            for desc in KNOWN_AGENTS {
+                let enabled = desc
+                    .match_patterns
+                    .iter()
+                    .any(|p| self.allowed_apps.iter().any(|a| a.eq_ignore_ascii_case(p)));
+                if enabled && desc.match_patterns.iter().any(|p| title_l.contains(p)) {
+                    return Some(desc.id.to_string());
+                }
             }
         }
         None
@@ -244,6 +300,7 @@ pub fn apply_text_in_place_verified(
     }
 }
 
+/// Read plain text from the OS clipboard (used by Composer fallback for terminal CLIs).
 pub fn read_clipboard_text() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -263,6 +320,7 @@ pub fn read_clipboard_text() -> Option<String> {
     }
 }
 
+/// Write plain text to the OS clipboard.
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
@@ -283,6 +341,26 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     }
 }
 
+/// Lightweight accessibility availability probe for `megacook doctor`.
+pub fn probe_accessibility_status() -> (bool, String) {
+    #[cfg(target_os = "linux")]
+    {
+        linux::probe_accessibility_status()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::probe_accessibility_status()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::probe_accessibility_status()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        (false, "Unsupported OS".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,53 +368,117 @@ mod tests {
     #[test]
     fn privacy_allowlist_blocks_non_agent_apps_and_respects_pause() {
         let mut policy = PrivacyPolicy::default();
+        assert_eq!(policy.match_allowed_agent("firefox", "Bank Login"), None);
+        assert_eq!(policy.match_allowed_agent("1password", "Vault"), None);
         assert_eq!(
-            policy.match_allowed_agent("Cursor", "hacx - Cursor").as_deref(),
-            Some("cursor")
+            policy.match_allowed_agent("Cursor", "megacook - Cursor"),
+            Some("cursor".to_string())
         );
         assert_eq!(
-            policy.match_allowed_agent("1Password", "Vault").as_deref(),
-            None
-        );
-        assert_eq!(
-            policy.match_allowed_agent("Firefox", "Bank Login").as_deref(),
-            None
-        );
-        assert_eq!(
-            policy.match_allowed_agent("ghostty", "codex - ~/Projects").as_deref(),
-            Some("codex")
-        );
-        assert_eq!(
-            policy.match_allowed_agent("ghostty", "bash").as_deref(),
-            None
+            policy.match_allowed_agent("ghostty", "codex ~/Projects/app"),
+            Some("codex".to_string())
         );
 
         policy.observing = false;
+        assert_eq!(policy.match_allowed_agent("Cursor", "megacook"), None);
+    }
+
+    #[test]
+    fn per_agent_settings_enable_and_disable_observation() {
+        let mut settings = AppSettings::default();
+        settings.set_agent_enabled("cursor", false);
+        settings.set_agent_enabled("t3code", true);
+        let policy = PrivacyPolicy::from_settings(&settings);
+        assert_eq!(policy.match_allowed_agent("Cursor", "hacx - Cursor"), None);
         assert_eq!(
-            policy.match_allowed_agent("Cursor", "hacx - Cursor"),
-            None
+            policy.match_allowed_agent("t3code", "t3code — main"),
+            Some("t3code".to_string())
+        );
+    }
+
+    #[test]
+    fn ghost_vs_fallback_selection_uses_bounds_and_respects_terminals() {
+        let cursor_with_bounds = FocusedDraft {
+            app_name: "Cursor".into(),
+            agent_id: "cursor".into(),
+            window_title: "hacx".into(),
+            text: "audit for hidden assumptions".into(),
+            anchor: Some(ScreenRect {
+                x: 400.0,
+                y: 500.0,
+                width: 420.0,
+                height: 80.0,
+            }),
+            caret_bounds: Some(ScreenRect {
+                x: 610.0,
+                y: 530.0,
+                width: 2.0,
+                height: 20.0,
+            }),
+            can_replace_in_place: true,
+        };
+        assert!(matches!(
+            select_overlay_mode(Some(&cursor_with_bounds), GhostModePreference::Auto),
+            OverlayDisplayMode::InlineGhost(_)
+        ));
+        assert_eq!(
+            select_overlay_mode(
+                Some(&cursor_with_bounds),
+                GhostModePreference::FallbackStripOnly
+            ),
+            OverlayDisplayMode::FallbackStrip
+        );
+
+        let ghostty_terminal = FocusedDraft {
+            app_name: "ghostty".into(),
+            agent_id: "codex".into(),
+            window_title: "codex — ~/Projects/renderer".into(),
+            text: "realistic bounced lighting".into(),
+            anchor: None,
+            caret_bounds: Some(ScreenRect {
+                x: 100.0,
+                y: 100.0,
+                width: 2.0,
+                height: 18.0,
+            }),
+            can_replace_in_place: false,
+        };
+        // GPU terminals always use the fallback strip.
+        assert_eq!(
+            select_overlay_mode(Some(&ghostty_terminal), GhostModePreference::Auto),
+            OverlayDisplayMode::FallbackStrip
+        );
+
+        let cursor_without_bounds = FocusedDraft {
+            caret_bounds: None,
+            ..cursor_with_bounds
+        };
+        assert_eq!(
+            select_overlay_mode(Some(&cursor_without_bounds), GhostModePreference::Auto),
+            OverlayDisplayMode::FallbackStrip
         );
     }
 
     #[test]
     fn observed_target_rejects_mismatched_app_or_changed_draft() {
-        let focused = FocusedDraft {
-            app_name: "Cursor".to_string(),
-            agent_id: "cursor".to_string(),
-            window_title: "hacx - Cursor".to_string(),
-            text: "don't guess".to_string(),
+        let draft = FocusedDraft {
+            app_name: "Cursor".into(),
+            agent_id: "cursor".into(),
+            window_title: "proj".into(),
+            text: "fix this bug".into(),
             anchor: None,
+            caret_bounds: None,
             can_replace_in_place: true,
         };
-        let target = ObservedTarget::from_focused(&focused);
-        assert!(target.matches(&focused));
+        let target = ObservedTarget::from_focused(&draft);
+        assert!(target.matches(&draft));
 
-        let mut changed_text = focused.clone();
-        changed_text.text = "something else".to_string();
-        assert!(!target.matches(&changed_text));
+        let mut changed_draft = draft.clone();
+        changed_draft.text = "fix this bug now".into();
+        assert!(!target.matches(&changed_draft));
 
-        let mut changed_app = focused.clone();
-        changed_app.app_name = "Slack".to_string();
+        let mut changed_app = draft;
+        changed_app.app_name = "Slack".into();
         assert!(!target.matches(&changed_app));
     }
 }

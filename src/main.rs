@@ -5,6 +5,7 @@ use megacook::adapters;
 use megacook::analyzer::ai::{AiSuggestionEngine, detect_agent_clis};
 use megacook::analyzer::{analyze_offline, apply_suggestion_in_place};
 use megacook::context::ipc::{ControlCommand, send_control_command};
+use megacook::doctor;
 use megacook::context::{LiveContextStore, resolve_active_context};
 use megacook::platform;
 use megacook::ui;
@@ -39,8 +40,12 @@ struct Cli {
 enum Commands {
     /// Launch only the non-focus-stealing floating suggestion overlay.
     Overlay,
+    /// Open the native Settings window directly.
+    Settings,
     /// Open the native Composer prefilled from clipboard (ideal for terminal CLIs).
     Composer,
+    /// Toggle the floating action menu in the running megacook overlay (ideal for compositor keybinds).
+    Actions,
     /// Accept the top suggestion in the running megacook overlay (ideal for Hyprland/Sway keybinds).
     Accept,
     /// Dismiss the top suggestion in the running megacook overlay.
@@ -95,6 +100,13 @@ enum Commands {
         #[arg(long)]
         project: bool,
     },
+    /// Check hooks, permissions, accessibility, display/overlay support, and AI provider availability.
+    Doctor {
+        #[arg(long)]
+        project: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage your personal vocabulary (defaults to poteto's 43 words).
     Vocab {
         #[command(subcommand)]
@@ -141,6 +153,9 @@ fn main() {
     match cli.command {
         None => ui::launch_app(false, None),
         Some(Commands::Overlay) => ui::launch_app(true, None),
+        Some(Commands::Settings) => ui::run_app(ui::SurfaceMode::SettingsWindow),
+        Some(Commands::Actions) => run_control_cmd(ControlCommand::ToggleActionMenu),
+        Some(Commands::Doctor { project, json }) => run_doctor(project, json),
         Some(Commands::Composer) => {
             let clip = platform::read_clipboard_text().unwrap_or_default();
             ui::launch_app(false, Some(clip));
@@ -326,6 +341,21 @@ fn main() {
 fn run_control_cmd(cmd: ControlCommand) {
     if let Err(e) = send_control_command(cmd) {
         eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+fn run_doctor(project: bool, json: bool) {
+    let report = doctor::run_doctor(project);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        print!("{}", report.format_human());
+    }
+    if report.has_failures() {
         std::process::exit(1);
     }
 }

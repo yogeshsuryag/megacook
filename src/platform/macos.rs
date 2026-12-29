@@ -162,6 +162,7 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
         window_title,
         text: text?,
         anchor: None,
+        caret_bounds: None,
         can_replace_in_place: true,
     })
 }
@@ -218,4 +219,20 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     }
     let _ = child.wait();
     Ok(())
+}
+
+pub fn probe_accessibility_status() -> (bool, String) {
+    let trusted = Command::new("osascript")
+        .args(["-e", "tell application \"System Events\" to get name of first process whose frontmost is true"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if trusted {
+        (true, "macOS Accessibility automation permitted".to_string())
+    } else {
+        (
+            false,
+            "Grant Accessibility permission to megacook in System Settings -> Privacy & Security -> Accessibility"
+                .to_string(),
+        )
+    }
 }
