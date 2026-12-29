@@ -177,6 +177,16 @@ pub struct ShortcutConfig {
     pub dismiss: String,
     #[serde(default)]
     pub escape_dismisses: bool,
+    #[serde(default = "default_open_launcher_shortcut")]
+    pub open_launcher: String,
+}
+
+fn default_open_launcher_shortcut() -> String {
+    if cfg!(target_os = "macos") {
+        "cmd+alt+m".to_string()
+    } else {
+        "ctrl+alt+m".to_string()
+    }
 }
 
 fn default_action_menu_shortcut() -> String {
@@ -223,6 +233,7 @@ impl Default for ShortcutConfig {
             add_to_vocab: default_add_vocab_shortcut(),
             dismiss: default_dismiss_shortcut(),
             escape_dismisses: false,
+            open_launcher: default_open_launcher_shortcut(),
         }
     }
 }
@@ -249,6 +260,10 @@ pub struct AppSettings {
     pub ai_enabled: bool,
     #[serde(default = "default_ai_provider")]
     pub ai_provider: String,
+    #[serde(default = "default_true")]
+    pub launch_at_login: bool,
+    #[serde(default)]
+    pub unwrapped_cli_notice_shown: bool,
 }
 
 pub fn default_enabled_agents() -> BTreeMap<String, bool> {
@@ -271,6 +286,8 @@ impl Default for AppSettings {
             chat_context_enabled: true,
             ai_enabled: true,
             ai_provider: "auto".to_string(),
+            launch_at_login: true,
+            unwrapped_cli_notice_shown: false,
         }
     }
 }

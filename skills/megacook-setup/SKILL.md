@@ -138,3 +138,13 @@ Then launch megacook:
 - `megacook` — opens the Vocabulary Launcher (with the background ghost overlay running)
 - `megacook settings` — opens the Settings window directly
 - `megacook overlay` — runs only the floating ghost overlay
+
+---
+
+## 5. Always-On Background Mode, Hotkey & Uninstall
+
+- **Background launch at login:** Installed automatically by `install.sh` (Linux `~/.config/autostart/megacook.desktop`, macOS `~/Library/LaunchAgents/tech.hacx.megacook.plist`) and `install.ps1` (Windows `HKCU\...\Run`, launching `megacook-gui.exe --background` with no console flash). Toggle anytime in **Settings -> General -> Launch at login**.
+- **Global launcher hotkey:** Press `Ctrl+Alt+M` (Linux/Windows) or `Cmd+Alt+M` (macOS) to open the Vocabulary window from anywhere (configurable in Settings).
+- **Close-to-hide & single-instance:** Closing the window hides it without quitting; launching `megacook` again opens the running instance's window.
+- **Tray / menu bar & quit:** Use the tray icon menu or run `megacook quit` to stop the background app.
+- **Clean uninstall:** Run `bash install.sh --uninstall` (Linux/macOS) or `.\install.ps1 -Uninstall` (Windows).

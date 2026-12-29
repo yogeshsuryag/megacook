@@ -73,6 +73,9 @@ pub enum ControlCommand {
     AddTopToVocab,
     TogglePause,
     ToggleActionMenu,
+    OpenVocab,
+    OpenSettings,
+    Quit,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -83,6 +86,7 @@ pub enum IpcEnvelope {
     PtyDraft(PtyDraftMessage),
     QueryPtySuggestion { session_id: String },
     ApplyPtyReplacement(PtyApplyReplacement),
+    Ping,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -286,6 +290,10 @@ fn handle_stream<R: Read, W: Write>(
                     let _ = writer.write_all(format!("{json}\n").as_bytes());
                     let _ = writer.flush();
                 }
+            }
+            Some(IpcEnvelope::Ping) => {
+                let _ = writer.write_all(b"pong\n");
+                let _ = writer.flush();
             }
             Some(IpcEnvelope::ApplyPtyReplacement(_)) | None => {}
         }
@@ -627,5 +635,54 @@ pub fn send_pty_apply_replacement(
         Err(ack
             .message
             .unwrap_or_else(|| "PTY session rejected replacement".to_string()))
+    }
+}
+
+/// Fast authenticated ping to verify whether a live megacook background instance is listening
+/// (returns false for stale socket files or unauthenticated listeners).
+pub fn ping_running_instance() -> bool {
+    let Ok(auth_token) = load_or_create_ipc_token() else {
+        return false;
+    };
+    let Ok(mut payload) = serde_json::to_string(&AuthenticatedEnvelope {
+        auth_token,
+        envelope: IpcEnvelope::Ping,
+    }) else {
+        return false;
+    };
+    payload.push('\n');
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        let Ok(mut stream) = UnixStream::connect(ipc_socket_path()) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+        if stream.write_all(payload.as_bytes()).is_err() {
+            return false;
+        }
+        let _ = stream.flush();
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream);
+        reader.read_line(&mut line).is_ok() && line.trim() == "pong"
+    }
+
+    #[cfg(windows)]
+    {
+        use std::net::TcpStream;
+        let Ok(mut stream) = TcpStream::connect(windows_ipc_addr()) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+        if stream.write_all(payload.as_bytes()).is_err() {
+            return false;
+        }
+        let _ = stream.flush();
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream);
+        reader.read_line(&mut line).is_ok() && line.trim() == "pong"
     }
 }

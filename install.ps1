@@ -1,94 +1,87 @@
-<#
-.SYNOPSIS
-  Install megacook on Windows from GitHub Releases, a local checkout, or a source zip.
-#>
 param(
-  [string]$Repo = $(if ($env:MEGACOOK_REPO) { $env:MEGACOOK_REPO } else { "https://github.com/yogeshsuryag/megacook" }),
-  [string]$Version = "latest",
-  [string]$Local = "",
   [string]$Zip = "",
   [string]$Prefix = "$env:LOCALAPPDATA\megacook\bin",
+  [string]$Repo = "https://github.com/yogeshsuryag/megacook",
   [switch]$NoHooks,
-  [switch]$WithShims
+  [switch]$NoShims,
+  [switch]$WithShims,
+  [switch]$NoAutostart,
+  [switch]$Start,
+  [switch]$Uninstall
 )
 
 $ErrorActionPreference = "Stop"
+
+$shimsDir = Join-Path $env:APPDATA "megacook\shims"
+$startMenuShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\megacook.lnk"
+$runKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+
+function Remove-FromUserPath([string]$Entry) {
+  $cur = [Environment]::GetEnvironmentVariable("Path", "User")
+  if ([string]::IsNullOrEmpty($cur)) { return }
+  $parts = $cur.Split(';') | Where-Object { $_ -and ($_.TrimEnd('\') -ine $Entry.TrimEnd('\')) }
+  [Environment]::SetEnvironmentVariable("Path", ($parts -join ';'), "User")
+}
+
+if ($Uninstall) {
+  Write-Host "Uninstalling megacook..."
+  $cliBin = Join-Path $Prefix "megacook.exe"
+  if (Test-Path $cliBin) {
+    try { & $cliBin quit 2>$null } catch {}
+    try { & $cliBin shim uninstall 2>$null } catch {}
+    try { & $cliBin uninstall --agent all 2>$null } catch {}
+  }
+  Remove-ItemProperty -Path $runKeyPath -Name "megacook" -ErrorAction SilentlyContinue
+  Remove-ItemProperty -Path $runKeyPath -Name "tech.hacx.megacook" -ErrorAction SilentlyContinue
+  Remove-Item -Force $startMenuShortcut -ErrorAction SilentlyContinue
+  Remove-Item -Recurse -Force $shimsDir -ErrorAction SilentlyContinue
+  Remove-Item -Force (Join-Path $Prefix "megacook.exe") -ErrorAction SilentlyContinue
+  Remove-Item -Force (Join-Path $Prefix "megacook-gui.exe") -ErrorAction SilentlyContinue
+  Remove-Item -Force (Join-Path $Prefix "megacook.ico") -ErrorAction SilentlyContinue
+  Remove-FromUserPath $shimsDir
+  Remove-FromUserPath $Prefix
+  Write-Host "megacook uninstalled cleanly."
+  exit 0
+}
+
 New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
 
 function Install-FromSource([string]$SrcDir) {
-  if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    throw "cargo not found on PATH. Install Rust from https://rustup.rs first."
-  }
-  Write-Host "Building megacook from source in $SrcDir..."
+  Write-Host "Building megacook (CLI + GUI-subsystem launcher) from $SrcDir..."
   Push-Location $SrcDir
   try {
-    cargo build --release
-    if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
-    Copy-Item -Force (Join-Path $SrcDir "target\release\megacook.exe") (Join-Path $Prefix "megacook.exe")
-    Write-Host "Installed megacook -> $Prefix\megacook.exe"
+    cargo build --release --bins
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    Copy-Item -Force "target\release\megacook.exe" (Join-Path $Prefix "megacook.exe")
+    Copy-Item -Force "target\release\megacook-gui.exe" (Join-Path $Prefix "megacook-gui.exe")
+    if (Test-Path "assets\icons\megacook.ico") {
+      Copy-Item -Force "assets\icons\megacook.ico" (Join-Path $Prefix "megacook.ico")
+    }
   } finally {
     Pop-Location
   }
 }
 
-function Try-DownloadRelease {
-  $asset = "megacook-x86_64-pc-windows-msvc.zip"
-  $base = $Repo.TrimEnd("/")
-  $url = if ($Version -eq "latest") {
-    "$base/releases/latest/download/$asset"
-  } else {
-    "$base/releases/download/$Version/$asset"
-  }
-
-  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("megacook-dl-" + [System.Guid]::NewGuid().ToString("N"))
-  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-  try {
-    Write-Host "Checking for prebuilt release at $url..."
-    $archive = Join-Path $tmp $asset
-    Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
-    Expand-Archive -Path $archive -DestinationPath $tmp -Force
-    $exe = Get-ChildItem -Path $tmp -Filter "megacook.exe" -Recurse | Select-Object -First 1
-    if ($null -ne $exe) {
-      Copy-Item -Force $exe.FullName (Join-Path $Prefix "megacook.exe")
-      Write-Host "Installed prebuilt megacook -> $Prefix\megacook.exe"
-      return $true
-    }
-  } catch {
-    return $false
-  } finally {
-    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
-  }
-  return $false
-}
-
-if ($Local -ne "") {
-  Install-FromSource $Local
-} elseif ($Zip -ne "") {
+if ($Zip -ne "") {
   $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("megacook-zip-" + [System.Guid]::NewGuid().ToString("N"))
-  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+  Expand-Archive -Path $Zip -DestinationPath $tmp -Force
   try {
-    Expand-Archive -Path $Zip -DestinationPath $tmp -Force
-    $toml = Get-ChildItem -Path $tmp -Filter "Cargo.toml" -Recurse | Select-Object -First 1
-    if ($null -eq $toml) { throw "Cargo.toml not found inside $Zip" }
-    Install-FromSource $toml.Directory.FullName
+    $cargo = Get-ChildItem -Path $tmp -Filter Cargo.toml -Recurse -Depth 2 | Select-Object -First 1
+    if (-not $cargo) { throw "Cargo.toml not found inside $Zip" }
+    Install-FromSource $cargo.DirectoryName
   } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
   }
 } elseif ((Test-Path ".\Cargo.toml") -and (Select-String -Path ".\Cargo.toml" -Pattern 'name = "megacook"' -Quiet)) {
-  if (-not (Try-DownloadRelease)) {
-    Write-Host "No prebuilt release found; building from current checkout..."
-    Install-FromSource (Get-Location).Path
-  }
+  Install-FromSource (Get-Location).Path
 } else {
-  if (-not (Try-DownloadRelease)) {
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("megacook-src-" + [System.Guid]::NewGuid().ToString("N"))
-    git clone --depth 1 $Repo $tmp
-    if ($LASTEXITCODE -ne 0) { throw "git clone failed for $Repo" }
-    try {
-      Install-FromSource $tmp
-    } finally {
-      Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
-    }
+  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("megacook-src-" + [System.Guid]::NewGuid().ToString("N"))
+  git clone --depth 1 $Repo $tmp
+  if ($LASTEXITCODE -ne 0) { throw "git clone failed for $Repo" }
+  try {
+    Install-FromSource $tmp
+  } finally {
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
   }
 }
 
@@ -96,34 +89,52 @@ $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ([string]::IsNullOrEmpty($userPath)) {
   [Environment]::SetEnvironmentVariable("Path", $Prefix, "User")
   $env:Path = "$env:Path;$Prefix"
-  Write-Host "Added $Prefix to user PATH."
 } elseif ($userPath -notlike "*$Prefix*") {
   [Environment]::SetEnvironmentVariable("Path", "$userPath;$Prefix", "User")
   $env:Path = "$env:Path;$Prefix"
-  Write-Host "Added $Prefix to user PATH."
 }
 
-$bin = Join-Path $Prefix "megacook.exe"
+$cliBin = Join-Path $Prefix "megacook.exe"
+$guiBin = Join-Path $Prefix "megacook-gui.exe"
+$iconPath = Join-Path $Prefix "megacook.ico"
+
+# Start Menu shortcut pointing to GUI-subsystem launcher (no console window flash)
+$wsh = New-Object -ComObject WScript.Shell
+$sc = $wsh.CreateShortcut($startMenuShortcut)
+$sc.TargetPath = $guiBin
+$sc.WorkingDirectory = $Prefix
+$sc.Description = "megacook — Prompt precision assistant for coding agents"
+if (Test-Path $iconPath) { $sc.IconLocation = $iconPath }
+$sc.Save()
+Write-Host "Installed Start Menu shortcut: $startMenuShortcut"
+
+if (-not $NoAutostart) {
+  Set-ItemProperty -Path $runKeyPath -Name "megacook" -Value ('"' + $guiBin + '" --background')
+  Write-Host "Registered login autostart in HKCU\...\Run"
+}
+
 if (-not $NoHooks) {
   Write-Host "Configuring coding-agent hooks and prompt skill..."
-  & $bin install --agent all
+  & $cliBin install --agent all
 }
 
-if ($WithShims) {
-  Write-Host "Installing opt-in CLI PTY wrapper shims..."
-  & $bin shim install
-  $shimsDir = Join-Path $env:APPDATA "megacook\shims"
+if (-not $NoShims) {
+  Write-Host "Installing automatic CLI PTY wrapper shims (opt out with -NoShims or 'megacook shim uninstall')..."
+  & $cliBin shim install
   $curUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
   if ([string]::IsNullOrEmpty($curUserPath)) {
     [Environment]::SetEnvironmentVariable("Path", $shimsDir, "User")
     $env:Path = "$shimsDir;$env:Path"
-    Write-Host "Prepended $shimsDir to user PATH (ahead of real agent binaries)."
   } elseif ($curUserPath -notlike "*$shimsDir*") {
     [Environment]::SetEnvironmentVariable("Path", "$shimsDir;$curUserPath", "User")
     $env:Path = "$shimsDir;$env:Path"
-    Write-Host "Prepended $shimsDir to user PATH (ahead of real agent binaries)."
   }
+  Write-Host "Prepended $shimsDir to user PATH (ahead of real agent binaries)."
+}
+
+if ($Start) {
+  Start-Process -FilePath $guiBin -ArgumentList "--background"
 }
 
 Write-Host ""
-& $bin doctor
+& $cliBin doctor

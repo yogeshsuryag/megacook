@@ -36,12 +36,13 @@ use overlay_geometry::{
     DisplayMetrics, InlineOverlayLayout, accessibility_rect_to_logical,
     compute_fallback_strip_rect, compute_inline_ghost_layout, estimated_action_menu_height,
 };
+use rune::tray::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use rune::{
     Align, App, AppHandle, AppSpec, Cx, DisplayTarget, El, KeyPolicy, OverlayHandle, OverlayInput,
     OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Shortcut, ShortcutId,
     TextEdit, Tx, WindowOptions, WindowSpec,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -207,7 +208,11 @@ pub struct AppState {
     pub pending_pty_drafts: Arc<Mutex<Vec<PtyDraftMessage>>>,
     pub active_pty_session: Option<String>,
     pub active_pty_reply_endpoint: Option<String>,
+    pub pty_sessions: HashMap<String, PtyDraftMessage>,
     pub shortcuts_owned_by_pty: bool,
+    pub launcher_shortcut_id: Option<ShortcutId>,
+    pub tray: Option<Tray>,
+    pub pending_unwrapped_notice: Arc<Mutex<Option<String>>>,
     pub shared_pty_suggestion: Arc<Mutex<Option<(String, PtySuggestionReply)>>>,
     pub platform: Arc<dyn PlatformBackend>,
     pub waker: Option<rune::Waker>,
@@ -323,7 +328,11 @@ impl AppState {
             pending_pty_drafts: Arc::new(Mutex::new(Vec::new())),
             active_pty_session: None,
             active_pty_reply_endpoint: None,
+            pty_sessions: HashMap::new(),
             shortcuts_owned_by_pty: false,
+            launcher_shortcut_id: None,
+            tray: None,
+            pending_unwrapped_notice: Arc::new(Mutex::new(None)),
             shared_pty_suggestion: Arc::new(Mutex::new(None)),
             platform,
             waker: None,
@@ -601,6 +610,76 @@ audit it for hidden assumptions".to_string();
         self.settings_store.settings.show_tab_keycap =
             !self.settings_store.settings.show_tab_keycap;
         self.persist_settings();
+    }
+
+    pub fn toggle_launch_at_login(&mut self) {
+        let next = !self.settings_store.settings.launch_at_login;
+        match crate::autostart::set_launch_at_login(next) {
+            Ok(()) => {
+                self.settings_store.settings.launch_at_login = next;
+                let _ = self.settings_store.save();
+                self.status_toast = Some(if next {
+                    "megacook will start quietly at login.".to_string()
+                } else {
+                    "Launch at login disabled.".to_string()
+                });
+            }
+            Err(err) => {
+                self.status_toast = Some(err);
+            }
+        }
+    }
+
+    pub fn cycle_open_launcher_shortcut(&mut self) {
+        let presets: &[&str] = if cfg!(target_os = "macos") {
+            &["cmd+alt+m", "cmd+shift+m", "alt+space"]
+        } else {
+            &["ctrl+alt+m", "ctrl+shift+m", "alt+space"]
+        };
+        let cur = self.settings_store.settings.shortcuts.open_launcher.as_str();
+        let idx = presets.iter().position(|p| *p == cur).unwrap_or(0);
+        let next = presets[(idx + 1) % presets.len()].to_string();
+        self.settings_store.settings.shortcuts.open_launcher = next.clone();
+        let _ = self.settings_store.save();
+        self.register_launcher_shortcut();
+        self.status_toast = Some(format!("Open Vocabulary hotkey set to {next}"));
+    }
+
+    pub fn register_launcher_shortcut(&mut self) {
+        let Some(ref ah) = self.app_handle else {
+            return;
+        };
+        if let Some(old_id) = self.launcher_shortcut_id.take() {
+            let _ = ah.unregister_shortcut(old_id);
+        }
+        let accel = self.settings_store.settings.shortcuts.open_launcher.clone();
+        if let Ok(sc) = accel.parse::<Shortcut>()
+            && let Ok(id) = ah.register_shortcut(sc, |st: &mut AppState, _tx: &mut Tx| {
+                st.open_and_focus_window(SurfaceMode::MainWindow);
+            })
+        {
+            self.launcher_shortcut_id = Some(id);
+        }
+    }
+
+    pub fn open_and_focus_window(&mut self, target_mode: SurfaceMode) {
+        self.mode = target_mode;
+        match target_mode {
+            SurfaceMode::SettingsWindow => self.main_view = MainView::Settings,
+            SurfaceMode::MainWindow => self.main_view = MainView::Vocabulary,
+            SurfaceMode::FloatingOverlay => {}
+        }
+        if let Some(ref ah) = self.app_handle {
+            ah.open();
+            ah.show();
+            ah.focus();
+        }
+    }
+
+    pub fn sync_tray_menu(&self) {
+        if let Some(ref tray) = self.tray {
+            tray.set_menu(build_tray_menu(self.privacy.observing));
+        }
     }
 
     pub fn toggle_escape_dismisses(&mut self) {
@@ -1129,8 +1208,26 @@ audit it for hidden assumptions".to_string();
             ControlCommand::AcceptTop => self.accept_top(),
             ControlCommand::DismissTop => self.dismiss_top(),
             ControlCommand::AddTopToVocab => self.add_top_to_vocab(),
-            ControlCommand::TogglePause => self.toggle_observing(),
+            ControlCommand::TogglePause => {
+                self.toggle_observing();
+                self.sync_tray_menu();
+            }
             ControlCommand::ToggleActionMenu => self.toggle_action_menu(),
+            ControlCommand::OpenVocab => self.open_and_focus_window(SurfaceMode::MainWindow),
+            ControlCommand::OpenSettings => self.open_and_focus_window(SurfaceMode::SettingsWindow),
+            ControlCommand::Quit => {
+                self.unregister_overlay_shortcuts();
+                if let (Some(ah), Some(id)) = (self.app_handle.as_ref(), self.launcher_shortcut_id.take()) {
+                    let _ = ah.unregister_shortcut(id);
+                }
+                if let Some(ref oh) = self.overlay_handle {
+                    oh.hide();
+                }
+                self.tray = None;
+                if let Some(ref ah) = self.app_handle {
+                    ah.quit();
+                }
+            }
         }
     }
 
@@ -1565,12 +1662,82 @@ fn setup_background_observers(s: &mut AppState, waker: rune::Waker) {
         },
     );
 
+    // Register the configurable global launcher hotkey (default Ctrl+Alt+M / Cmd+Alt+M).
+    s.register_launcher_shortcut();
+
+    // Create native system tray / menu bar icon (Linux SNI, macOS NSStatusItem, Windows Shell_NotifyIcon).
+    if let Some(ref ah) = s.app_handle {
+        const TRAY_RGBA: &[u8] = include_bytes!("../../assets/icons/tray-32.rgba");
+        let icon = TrayIcon::rgba(32, 32, TRAY_RGBA.to_vec());
+        {
+            let spec = TraySpec::new("tech.hacx.megacook", "megacook", icon)
+                .tooltip("megacook — Prompt precision assistant")
+                .menu(build_tray_menu(s.privacy.observing));
+            let ah_tray = ah.clone();
+            if let Ok(tray) = Tray::new(spec, move |event| match event {
+                TrayEvent::Activate { token } => {
+                    if let Some(tok) = token {
+                        ah_tray.activate(tok);
+                    }
+                    ah_tray.update(|st, _tx| {
+                        st.open_and_focus_window(SurfaceMode::MainWindow);
+                    });
+                }
+                TrayEvent::Menu(id) => {
+                    if let Some(tok) = Tray::take_activation_token() {
+                        ah_tray.activate(tok);
+                    }
+                    match id.as_str() {
+                        "open_vocab" => {
+                            ah_tray.update(|st, _tx| {
+                                st.open_and_focus_window(SurfaceMode::MainWindow);
+                            });
+                        }
+                        "open_settings" => {
+                            ah_tray.update(|st, _tx| {
+                                st.open_and_focus_window(SurfaceMode::SettingsWindow);
+                            });
+                        }
+                        "toggle_pause" => {
+                            ah_tray.update(|st, _tx| {
+                                st.toggle_observing();
+                                st.sync_tray_menu();
+                            });
+                        }
+                        "quit" => {
+                            ah_tray.update(|st, _tx| {
+                                st.handle_control_command(ControlCommand::Quit);
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }) {
+                s.tray = Some(tray);
+            }
+        }
+    }
+
+    // macOS first-run Accessibility prompt when permission hasn't been granted yet.
+    #[cfg(target_os = "macos")]
+    {
+        let (ok, msg) = crate::platform::probe_accessibility_status();
+        if !ok {
+            s.status_toast = Some(format!(
+                "Accessibility permission needed for live GUI suggestions: {msg}"
+            ));
+        }
+    }
+
     spawn_observer_thread(
         Arc::clone(&s.observing_flag),
         Arc::clone(&s.shared_policy),
         Arc::clone(&s.platform),
         live_ipc,
         Arc::clone(&s.shared_observation),
+        Arc::clone(&s.pending_unwrapped_notice),
+        Arc::new(AtomicBool::new(s.settings_store.settings.unwrapped_cli_notice_shown)),
         waker,
     );
 }
@@ -1587,10 +1754,24 @@ pub fn launch_app(overlay_only: bool, composer_prefill: Option<String>) {
 
 /// Launch the native Rune desktop application in a specific surface mode.
 pub fn run_app(mode: SurfaceMode) {
-    run_app_with_prefill(mode, None);
+    run_app_with_options(mode, None, mode != SurfaceMode::FloatingOverlay);
+}
+
+/// Launch the native Rune desktop application with explicit initial visibility
+/// (`start_visible = false` starts hidden in the background for login autostart / tray mode).
+pub fn run_app_with_options(mode: SurfaceMode, prefill: Option<String>, start_visible: bool) {
+    run_app_with_prefill_and_visibility(mode, prefill, start_visible);
 }
 
 fn run_app_with_prefill(mode: SurfaceMode, prefill: Option<String>) {
+    run_app_with_prefill_and_visibility(mode, prefill, mode != SurfaceMode::FloatingOverlay);
+}
+
+fn run_app_with_prefill_and_visibility(
+    mode: SurfaceMode,
+    prefill: Option<String>,
+    start_visible: bool,
+) {
     if is_headless_invocation() {
         rune::run(AppSpec::<AppState> {
             scenes: &[
@@ -1662,6 +1843,10 @@ fn run_app_with_prefill(mode: SurfaceMode, prefill: Option<String>) {
         if mode == SurfaceMode::FloatingOverlay {
             // Keep the host window hidden; all live suggestions render through the native OverlaySpec.
             vec![WindowSpec::from_app("megacook", app).options(overlay_window_options())]
+        } else if !start_visible {
+            let mut opts = WindowOptions::default();
+            opts.visible = false;
+            vec![WindowSpec::from_app("megacook", app).options(opts)]
         } else {
             vec![WindowSpec::from_app("megacook", app)]
         }
@@ -1680,19 +1865,76 @@ pub fn default_layer_shell_overlay_options() -> OverlayOptions {
     }
 }
 
+fn build_tray_menu(observing: bool) -> Vec<TrayItem> {
+    vec![
+        TrayItem::action("open_vocab", "Open Vocabulary"),
+        TrayItem::action("open_settings", "Settings…"),
+        TrayItem::Separator,
+        TrayItem::action(
+            "toggle_pause",
+            if observing {
+                "Pause Observation"
+            } else {
+                "Resume Observation"
+            },
+        ),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit megacook"),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_observer_thread(
     observing_flag: Arc<AtomicBool>,
     shared_policy: Arc<Mutex<PrivacyPolicy>>,
     platform: Arc<dyn PlatformBackend>,
     live_ipc: LiveContextStore,
     shared_obs: Arc<Mutex<Option<ObservedSnapshot>>>,
+    pending_unwrapped_notice: Arc<Mutex<Option<String>>>,
+    notice_shown_flag: Arc<AtomicBool>,
     waker: rune::Waker,
 ) {
     std::thread::spawn(move || {
         let mut last_state: Option<(String, String, String)> = None;
+        let mut last_proc_scan = std::time::Instant::now() - Duration::from_secs(10);
+        let mut cached_running = crate::platform::agents::RunningAgents::default();
+
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            let sleep_ms = if cached_running.has_any_gui() { 250 } else { 1500 };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+
             if !observing_flag.load(Ordering::Acquire) {
+                if last_state.take().is_some() {
+                    let mut g = shared_obs.lock().unwrap_or_else(|e| e.into_inner());
+                    *g = Some(ObservedSnapshot {
+                        focused: None,
+                        context: None,
+                    });
+                    drop(g);
+                    waker();
+                }
+                continue;
+            }
+
+            if last_proc_scan.elapsed() >= Duration::from_secs(2) {
+                last_proc_scan = std::time::Instant::now();
+                cached_running = crate::platform::agents::detect_running_agents();
+
+                if !cached_running.cli_agents.is_empty()
+                    && !notice_shown_flag.load(Ordering::Relaxed)
+                {
+                    let agent = cached_running.cli_agents[0];
+                    if let Ok(mut slot) = pending_unwrapped_notice.lock() {
+                        *slot = Some(format!(
+                            "Detected '{agent}' CLI running unwrapped. Run 'megacook shim install' or 'megacook run {agent}' for live prompt suggestions."
+                        ));
+                    }
+                    notice_shown_flag.store(true, Ordering::Relaxed);
+                    waker();
+                }
+            }
+
+            if !cached_running.has_any_gui() {
                 if last_state.take().is_some() {
                     let mut g = shared_obs.lock().unwrap_or_else(|e| e.into_inner());
                     *g = Some(ObservedSnapshot {
@@ -1750,8 +1992,23 @@ fn poll_updates(s: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *g)
     };
+    if let Some(notice) = s
+        .pending_unwrapped_notice
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        && s.pty_sessions.is_empty()
+        && !s.settings_store.settings.unwrapped_cli_notice_shown
+    {
+        s.settings_store.settings.unwrapped_cli_notice_shown = true;
+        let _ = s.settings_store.save();
+        s.status_toast = Some(notice);
+        dirty = true;
+    }
+
     for msg in pty_msgs {
-        if !msg.active || msg.text.trim().is_empty() {
+        if !msg.active {
+            s.pty_sessions.remove(&msg.session_id);
             if s.active_pty_session.as_deref() == Some(msg.session_id.as_str()) {
                 s.active_pty_session = None;
                 s.active_pty_reply_endpoint = None;
@@ -1761,7 +2018,17 @@ fn poll_updates(s: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
                 });
                 dirty = true;
             }
+        } else if msg.text.trim().is_empty() {
+            s.pty_sessions.insert(msg.session_id.clone(), msg.clone());
+            if s.active_pty_session.as_deref() == Some(msg.session_id.as_str()) {
+                let _ = s.apply_observed_snapshot(ObservedSnapshot {
+                    focused: None,
+                    context: None,
+                });
+                dirty = true;
+            }
         } else {
+            s.pty_sessions.insert(msg.session_id.clone(), msg.clone());
             s.active_pty_session = Some(msg.session_id.clone());
             s.active_pty_reply_endpoint = msg.reply_endpoint.clone();
             let ctx = resolve_active_context(Some(&msg.agent), &s.live_ipc);

@@ -3,3 +3,4 @@ Cargo.lock
 *.png
 *.swp
 .DS_Store
+!assets/icons/*.png

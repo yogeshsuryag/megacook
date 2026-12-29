@@ -18,8 +18,8 @@
 
 use crate::analyzer::analyze_offline;
 use crate::context::ipc::{
-    PtyApplyReplacement, PtyDraftMessage, PtySuggestionReply, query_pty_suggestion, send_pty_draft,
-    start_pty_callback_server,
+    PtyApplyReplacement, PtyDraftMessage, PtySuggestionReply, ping_running_instance,
+    query_pty_suggestion, send_pty_draft, start_pty_callback_server,
 };
 use crate::vocab::VocabStore;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as terminal_size};
@@ -1157,6 +1157,34 @@ impl DebouncedIpcPublisher {
 
 /// Run `agent` inside a transparent PTY wrapper, streaming prompts to megacook over IPC
 /// and supporting Tab-to-accept (only when a suggestion is visible) plus GUI overlay accept.
+fn spawn_background_daemon() {
+    let Ok(cur) = std::env::current_exe() else {
+        return;
+    };
+    #[cfg(windows)]
+    let daemon_exe = cur
+        .parent()
+        .map(|p| p.join("megacook-gui.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or(cur);
+    #[cfg(not(windows))]
+    let daemon_exe = cur;
+
+    let mut cmd = std::process::Command::new(daemon_exe);
+    cmd.arg("--background")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    let _ = cmd.spawn();
+}
+
 pub fn run_wrapped_agent(
     agent: &str,
     bin_override: Option<&str>,
@@ -1183,6 +1211,12 @@ pub fn run_wrapped_agent(
     let nested = std::env::var("MEGACOOK_SHIM_ACTIVE").ok().as_deref() == Some("1");
     if !is_tty || nested || is_non_interactive_invocation(args) {
         return exec_real_binary_direct(&real_bin, args);
+    }
+
+    if std::env::var("MEGACOOK_NO_AUTOSTART").ok().as_deref() != Some("1")
+        && !ping_running_instance()
+    {
+        spawn_background_daemon();
     }
 
     let (cols, rows) = terminal_size().unwrap_or((120, 36));

@@ -385,6 +385,17 @@ fn view_general_section(s: &AppState) -> El {
             ),
         ),
         setting_row(
+            "Launch at login",
+            "Start megacook quietly in the background when you sign in",
+            toggle_switch(
+                "general-launch-at-login",
+                s.settings_store.settings.launch_at_login,
+                |st: &mut AppState| {
+                    st.toggle_launch_at_login();
+                },
+            ),
+        ),
+        setting_row(
             "Vocabulary Launcher",
             "Browse, search, and edit your precision terms",
             value_button("general-open-vocab", "Open", |st: &mut AppState| {
@@ -393,7 +404,19 @@ fn view_general_section(s: &AppState) -> El {
         ),
     ];
 
+    let open_hotkey_label = s.settings_store.settings.shortcuts.open_launcher.clone();
     let shortcut_rows = vec![
+        setting_row(
+            "Open Vocabulary",
+            "Global hotkey to open or focus the megacook window from anywhere",
+            value_button(
+                "general-open-launcher-hotkey",
+                &open_hotkey_label,
+                |st: &mut AppState| {
+                    st.cycle_open_launcher_shortcut();
+                },
+            ),
+        ),
         setting_row(
             "Accept suggestion",
             "Replaces the underlined phrase only while a suggestion is visible",

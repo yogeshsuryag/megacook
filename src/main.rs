@@ -33,6 +33,10 @@ struct Cli {
     #[arg(long, hide = true)]
     tree: Option<String>,
 
+    /// Start hidden in the background (for login autostart and tray mode).
+    #[arg(long, short = 'b')]
+    background: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -71,6 +75,8 @@ enum Commands {
     AddTop,
     /// Toggle observation pause/resume on the running megacook overlay.
     TogglePause,
+    /// Cleanly quit the running megacook background app.
+    Quit,
     /// Analyze a prompt from the CLI (offline instant pass, plus --ai to use installed agent quota).
     Analyze {
         /// Prompt text to analyze.
@@ -178,8 +184,8 @@ fn main() {
 
     let cli = Cli::parse();
     match cli.command {
-        None => ui::launch_app(false, None),
-        Some(Commands::Overlay) => ui::launch_app(true, None),
+        None => megacook::run_gui_entry(cli.background, false),
+        Some(Commands::Overlay) => ui::run_app_with_options(ui::SurfaceMode::FloatingOverlay, None, false),
         Some(Commands::Run { agent, bin, args }) => {
             match pty_wrapper::run_wrapped_agent(&agent, bin.as_deref(), &args) {
                 Ok(code) => std::process::exit(code),
@@ -190,7 +196,7 @@ fn main() {
             }
         }
         Some(Commands::Shim { action }) => run_shim_action(action),
-        Some(Commands::Settings) => ui::run_app(ui::SurfaceMode::SettingsWindow),
+        Some(Commands::Settings) => megacook::run_gui_entry(false, true),
         Some(Commands::Actions) => run_control_cmd(ControlCommand::ToggleActionMenu),
         Some(Commands::Doctor { project, json }) => run_doctor(project, json),
         Some(Commands::Composer) => {
@@ -201,6 +207,7 @@ fn main() {
         Some(Commands::Dismiss) => run_control_cmd(ControlCommand::DismissTop),
         Some(Commands::AddTop) => run_control_cmd(ControlCommand::AddTopToVocab),
         Some(Commands::TogglePause) => run_control_cmd(ControlCommand::TogglePause),
+        Some(Commands::Quit) => run_control_cmd(ControlCommand::Quit),
         Some(Commands::Hook { agent }) => adapters::hook::run_hook(&agent),
         Some(Commands::Analyze {
             prompt,

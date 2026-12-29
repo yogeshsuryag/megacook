@@ -1,105 +1,257 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# megacook installer for Linux and macOS
 REPO="${MEGACOOK_REPO:-https://github.com/yogeshsuryag/megacook}"
 PREFIX="${MEGACOOK_PREFIX:-$HOME/.local/bin}"
-VERSION="latest"
-LOCAL_DIR=""
-ZIP_FILE=""
 INSTALL_HOOKS=1
-INSTALL_SHIMS=0
-
-usage() {
-  cat <<'EOF'
-Install megacook (macOS & Linux)
-
-Usage:
-  install.sh [options]
-
-Options:
-  --repo <url>       GitHub repo URL (default: $MEGACOOK_REPO or https://github.com/yogeshsuryag/megacook)
-  --version <tag>    Release tag (default: latest)
-  --local <dir>      Build and install from a local megacook checkout
-  --zip <file>       Extract and build from a megacook source zip
-  --prefix <dir>     Install directory for the binary (default: ~/.local/bin)
-  --no-hooks         Skip running 'megacook install --agent all'
-  --with-shims       Install opt-in PTY wrapper shims for codex, cursor-agent, grok, agy, opencode
-  -h, --help         Show this help
-EOF
-}
+INSTALL_SHIMS=1
+INSTALL_AUTOSTART=1
+START_BG=0
+ZIP_FILE=""
+PREBUILT_BIN=""
+UNINSTALL=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --repo) REPO="$2"; shift 2 ;;
-    --version) VERSION="$2"; shift 2 ;;
-    --local) LOCAL_DIR="$2"; shift 2 ;;
     --zip) ZIP_FILE="$2"; shift 2 ;;
     --prefix) PREFIX="$2"; shift 2 ;;
+    --bin) PREBUILT_BIN="$2"; shift 2 ;;
     --no-hooks) INSTALL_HOOKS=0; shift ;;
     --with-shims) INSTALL_SHIMS=1; shift ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+    --no-shims) INSTALL_SHIMS=0; shift ;;
+    --no-autostart) INSTALL_AUTOSTART=0; shift ;;
+    --start) START_BG=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: install.sh [OPTIONS]
+  --zip <path>       Install from a local megacook source zip
+  --prefix <dir>     Binary install directory (default: ~/.local/bin)
+  --bin <path>       Install an existing prebuilt megacook binary (skips cargo build)
+  --no-hooks         Skip coding-agent hook and SKILL.md setup
+  --no-shims         Opt out of automatic CLI wrapper shims and shell PATH block
+  --no-autostart     Opt out of launch-at-login registration
+  --start            Start megacook in the background right after installing
+  --uninstall        Remove megacook binary, app entry, autostart, icons, shims, and shell PATH block
+EOF
+      exit 0
+      ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
 
-mkdir -p "$PREFIX"
+OS_NAME="$(uname -s)"
+if [[ "$OS_NAME" == "Darwin" ]]; then
+  SHIMS_DIR="$HOME/Library/Application Support/megacook/shims"
+else
+  SHIMS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/megacook/shims"
+fi
 
-install_from_source_dir() {
-  local src_dir="$1"
-  if ! command -v cargo >/dev/null 2>&1; then
-    echo "Error: cargo not found on PATH. Install Rust via https://rustup.rs first." >&2
-    exit 1
+SHIM_MARK_START="# >>> megacook shims >>>"
+SHIM_MARK_END="# <<< megacook shims <<<"
+
+remove_shell_shim_block() {
+  local rc="$1"
+  if [[ -f "$rc" ]] && grep -qF "$SHIM_MARK_START" "$rc" 2>/dev/null; then
+    local tmp_rc
+    tmp_rc="$(mktemp)"
+    awk -v s="$SHIM_MARK_START" -v e="$SHIM_MARK_END" '
+      $0 == s { skip=1; next }
+      $0 == e { skip=0; next }
+      !skip { print }
+    ' "$rc" > "$tmp_rc"
+    mv "$tmp_rc" "$rc"
+    echo "Removed megacook PATH block from $rc"
   fi
-  echo "Building megacook from source in $src_dir..."
-  (cd "$src_dir" && cargo build --release)
-  install -m 755 "$src_dir/target/release/megacook" "$PREFIX/megacook"
-  echo "Installed megacook -> $PREFIX/megacook"
 }
 
-try_download_release() {
-  local os arch target asset url tmpdir
-  os="$(uname -s)"
-  arch="$(uname -m)"
-  case "$os" in
-    Linux)
-      case "$arch" in
-        x86_64|amd64) target="x86_64-unknown-linux-gnu" ;;
-        *) return 1 ;;
-      esac
-      ;;
-    Darwin)
-      case "$arch" in
-        arm64|aarch64) target="aarch64-apple-darwin" ;;
-        x86_64) target="x86_64-apple-darwin" ;;
-        *) return 1 ;;
-      esac
-      ;;
-    *) return 1 ;;
-  esac
+add_shell_shim_block_posix() {
+  local rc="$1"
+  [[ -f "$rc" ]] || return 0
+  remove_shell_shim_block "$rc"
+  cat >> "$rc" <<EOF
+$SHIM_MARK_START
+export PATH="$SHIMS_DIR:\$PATH"
+$SHIM_MARK_END
+EOF
+  echo "Added reversible megacook shims PATH block to $rc"
+}
 
-  asset="megacook-${target}.tar.gz"
-  if [[ "$VERSION" == "latest" ]]; then
-    url="${REPO%/}/releases/latest/download/${asset}"
-  else
-    url="${REPO%/}/releases/download/${VERSION}/${asset}"
+add_shell_shim_block_fish() {
+  local rc="$1"
+  [[ -f "$rc" ]] || return 0
+  remove_shell_shim_block "$rc"
+  cat >> "$rc" <<EOF
+$SHIM_MARK_START
+fish_add_path -p "$SHIMS_DIR"
+$SHIM_MARK_END
+EOF
+  echo "Added reversible megacook shims PATH block to $rc"
+}
+
+if [[ "$UNINSTALL" -eq 1 ]]; then
+  echo "Uninstalling megacook..."
+  if [[ -x "$PREFIX/megacook" ]]; then
+    "$PREFIX/megacook" quit >/dev/null 2>&1 || true
+    "$PREFIX/megacook" shim uninstall >/dev/null 2>&1 || true
+    "$PREFIX/megacook" uninstall --agent all >/dev/null 2>&1 || true
   fi
 
-  tmpdir="$(mktemp -d)"
-  trap 'rm -rf "$tmpdir"' RETURN
-  echo "Checking for prebuilt release at $url..."
-  if curl -fsSL "$url" -o "$tmpdir/$asset" 2>/dev/null; then
-    tar -xzf "$tmpdir/$asset" -C "$tmpdir"
-    if [[ -f "$tmpdir/megacook" ]]; then
-      install -m 755 "$tmpdir/megacook" "$PREFIX/megacook"
-      echo "Installed prebuilt megacook -> $PREFIX/megacook"
-      return 0
+  rm -f "$PREFIX/megacook"
+  rm -rf "$SHIMS_DIR"
+
+  remove_shell_shim_block "$HOME/.bashrc"
+  remove_shell_shim_block "$HOME/.zshrc"
+  remove_shell_shim_block "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+
+  if [[ "$OS_NAME" == "Darwin" ]]; then
+    PLIST="$HOME/Library/LaunchAgents/tech.hacx.megacook.plist"
+    if [[ -f "$PLIST" ]]; then
+      launchctl unload -w "$PLIST" >/dev/null 2>&1 || true
+      rm -f "$PLIST"
+    fi
+    rm -rf "$HOME/Applications/megacook.app"
+  else
+    rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/megacook.desktop"
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/megacook.desktop"
+    for sz in 16 32 48 64 128 256 512; do
+      rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/${sz}x${sz}/apps/megacook.png"
+    done
+  fi
+
+  echo "megacook uninstalled cleanly."
+  exit 0
+fi
+
+mkdir -p "$PREFIX"
+SRC_DIR=""
+
+install_icons_and_app_entry() {
+  local src_root="$1"
+  local icon_dir="$src_root/assets/icons"
+
+  if [[ "$OS_NAME" == "Darwin" ]]; then
+    local app_bundle="$HOME/Applications/megacook.app"
+    mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
+    cp "$PREFIX/megacook" "$app_bundle/Contents/MacOS/megacook"
+    chmod +x "$app_bundle/Contents/MacOS/megacook"
+    if [[ -f "$icon_dir/megacook.icns" ]]; then
+      cp "$icon_dir/megacook.icns" "$app_bundle/Contents/Resources/megacook.icns"
+    fi
+    cat > "$app_bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>megacook</string>
+  <key>CFBundleDisplayName</key>
+  <string>megacook</string>
+  <key>CFBundleIdentifier</key>
+  <string>tech.hacx.megacook</string>
+  <key>CFBundleVersion</key>
+  <string>0.1.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleExecutable</key>
+  <string>megacook</string>
+  <key>CFBundleIconFile</key>
+  <string>megacook</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>megacook uses Accessibility to read and refine prompt drafts only inside your enabled coding agents.</string>
+</dict>
+</plist>
+PLIST
+    if command -v codesign >/dev/null 2>&1; then
+      codesign --force --deep --sign - "$app_bundle" >/dev/null 2>&1 || true
+    fi
+    echo "Installed macOS app bundle: $app_bundle"
+
+    if [[ "$INSTALL_AUTOSTART" -eq 1 ]]; then
+      mkdir -p "$HOME/Library/LaunchAgents"
+      cat > "$HOME/Library/LaunchAgents/tech.hacx.megacook.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>tech.hacx.megacook</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$app_bundle/Contents/MacOS/megacook</string>
+    <string>--background</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+EOF
+      echo "Installed LaunchAgent: $HOME/Library/LaunchAgents/tech.hacx.megacook.plist"
+    fi
+  else
+    local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+    local config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+    mkdir -p "$data_home/applications"
+    for sz in 16 32 48 64 128 256 512; do
+      if [[ -f "$icon_dir/megacook-${sz}.png" ]]; then
+        mkdir -p "$data_home/icons/hicolor/${sz}x${sz}/apps"
+        cp "$icon_dir/megacook-${sz}.png" "$data_home/icons/hicolor/${sz}x${sz}/apps/megacook.png"
+      fi
+    done
+
+    cat > "$data_home/applications/megacook.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=megacook
+Comment=Context-aware prompt precision assistant for coding agents
+Exec="$PREFIX/megacook"
+Icon=megacook
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=false
+EOF
+    echo "Installed desktop entry: $data_home/applications/megacook.desktop"
+
+    if [[ "$INSTALL_AUTOSTART" -eq 1 ]]; then
+      mkdir -p "$config_home/autostart"
+      cat > "$config_home/autostart/megacook.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=megacook
+Comment=Context-aware prompt precision assistant for coding agents
+Exec="$PREFIX/megacook" --background
+Icon=megacook
+Terminal=false
+X-GNOME-Autostart-enabled=true
+Categories=Development;Utility;
+EOF
+      echo "Installed login autostart: $config_home/autostart/megacook.desktop"
     fi
   fi
-  return 1
 }
 
-if [[ -n "$LOCAL_DIR" ]]; then
-  install_from_source_dir "$LOCAL_DIR"
+install_from_source_dir() {
+  local dir="$1"
+  SRC_DIR="$dir"
+  echo "Building megacook from source in $dir..."
+  (cd "$dir" && cargo build --release --bin megacook)
+  install -m 755 "$dir/target/release/megacook" "$PREFIX/megacook"
+}
+
+if [[ -n "$PREBUILT_BIN" ]]; then
+  install -m 755 "$PREBUILT_BIN" "$PREFIX/megacook"
+  if [[ -d "./assets/icons" ]]; then
+    SRC_DIR="."
+  fi
 elif [[ -n "$ZIP_FILE" ]]; then
   TMP_ZIP="$(mktemp -d)"
   trap 'rm -rf "$TMP_ZIP"' EXIT
@@ -111,18 +263,16 @@ elif [[ -n "$ZIP_FILE" ]]; then
   fi
   install_from_source_dir "$(dirname "$CARGO_TOML")"
 elif [[ -f "./Cargo.toml" ]] && grep -q 'name = "megacook"' ./Cargo.toml 2>/dev/null; then
-  if ! try_download_release; then
-    echo "No prebuilt release found; building from current checkout..."
-    install_from_source_dir "."
-  fi
+  install_from_source_dir "."
 else
-  if ! try_download_release; then
-    echo "No prebuilt release found at $REPO; cloning source to build..."
-    TMP_CLONE="$(mktemp -d)"
-    trap 'rm -rf "$TMP_CLONE"' EXIT
-    git clone --depth 1 "$REPO" "$TMP_CLONE/megacook"
-    install_from_source_dir "$TMP_CLONE/megacook"
-  fi
+  TMP_CLONE="$(mktemp -d)"
+  trap 'rm -rf "$TMP_CLONE"' EXIT
+  git clone --depth 1 "$REPO" "$TMP_CLONE/megacook"
+  install_from_source_dir "$TMP_CLONE/megacook"
+fi
+
+if [[ -n "$SRC_DIR" ]]; then
+  install_icons_and_app_entry "$SRC_DIR"
 fi
 
 ORIG_PATH="$PATH"
@@ -134,21 +284,15 @@ if [[ "$INSTALL_HOOKS" -eq 1 ]]; then
 fi
 
 if [[ "$INSTALL_SHIMS" -eq 1 ]]; then
-  echo "Installing opt-in CLI PTY wrapper shims..."
+  echo "Installing automatic CLI PTY wrapper shims (opt out anytime with 'megacook shim uninstall')..."
   "$PREFIX/megacook" shim install || true
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    SHIMS_DIR="$HOME/Library/Application Support/megacook/shims"
-  else
-    SHIMS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/megacook/shims"
-  fi
-  if [[ ":$ORIG_PATH:" != *":$SHIMS_DIR:"* ]]; then
-    echo ""
-    echo "To activate CLI shims ahead of real agent binaries, prepend the shims dir to PATH:"
-    echo "  # bash (~/.bashrc) or zsh (~/.zshrc):"
-    echo "  export PATH=\"$SHIMS_DIR:\$PATH\""
-    echo "  # fish (~/.config/fish/config.fish):"
-    echo "  fish_add_path -p \"$SHIMS_DIR\""
-  fi
+  add_shell_shim_block_posix "$HOME/.bashrc"
+  add_shell_shim_block_posix "$HOME/.zshrc"
+  add_shell_shim_block_fish "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+fi
+
+if [[ "$START_BG" -eq 1 ]]; then
+  nohup "$PREFIX/megacook" --background >/dev/null 2>&1 &
 fi
 
 echo ""
@@ -157,5 +301,5 @@ echo ""
 if [[ ":$ORIG_PATH:" != *":$PREFIX:"* ]]; then
   echo ""
   echo "Add $PREFIX to your shell PATH:"
-  echo "  export PATH=\"$PREFIX:\$PATH\""
+  echo "  export PATH="$PREFIX:\$PATH""
 fi

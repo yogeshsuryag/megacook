@@ -7,6 +7,8 @@
 //! - Verified Accept only writes back to the exact same allowlisted app/field if it still holds the expected draft.
 //! - Zero keystroke logging, zero telemetry, drafts live in memory only.
 
+pub mod agents;
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
