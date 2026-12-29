@@ -112,6 +112,17 @@ if (-not $NoHooks) {
 if ($WithShims) {
   Write-Host "Installing opt-in CLI PTY wrapper shims..."
   & $bin shim install
+  $shimsDir = Join-Path $env:APPDATA "megacook\shims"
+  $curUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+  if ([string]::IsNullOrEmpty($curUserPath)) {
+    [Environment]::SetEnvironmentVariable("Path", $shimsDir, "User")
+    $env:Path = "$shimsDir;$env:Path"
+    Write-Host "Prepended $shimsDir to user PATH (ahead of real agent binaries)."
+  } elseif ($curUserPath -notlike "*$shimsDir*") {
+    [Environment]::SetEnvironmentVariable("Path", "$shimsDir;$curUserPath", "User")
+    $env:Path = "$shimsDir;$env:Path"
+    Write-Host "Prepended $shimsDir to user PATH (ahead of real agent binaries)."
+  }
 }
 
 Write-Host ""

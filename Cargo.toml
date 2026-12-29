@@ -24,6 +24,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 crossterm = "0.28"
 portable-pty = "0.9"
+unicode-segmentation = "1.12"
 ureq = { version = "3.0", default-features = false }
 vt100 = "0.15"
 
@@ -66,9 +67,12 @@ zbus = "5"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Threading",
     "Win32_System_Variant",
-    "Win32_System_Ole",
     "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

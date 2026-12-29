@@ -136,6 +136,19 @@ fi
 if [[ "$INSTALL_SHIMS" -eq 1 ]]; then
   echo "Installing opt-in CLI PTY wrapper shims..."
   "$PREFIX/megacook" shim install || true
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    SHIMS_DIR="$HOME/Library/Application Support/megacook/shims"
+  else
+    SHIMS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/megacook/shims"
+  fi
+  if [[ ":$ORIG_PATH:" != *":$SHIMS_DIR:"* ]]; then
+    echo ""
+    echo "To activate CLI shims ahead of real agent binaries, prepend the shims dir to PATH:"
+    echo "  # bash (~/.bashrc) or zsh (~/.zshrc):"
+    echo "  export PATH="$SHIMS_DIR:$PATH""
+    echo "  # fish (~/.config/fish/config.fish):"
+    echo "  fish_add_path -p "$SHIMS_DIR""
+  fi
 fi
 
 echo ""

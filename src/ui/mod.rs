@@ -22,7 +22,10 @@ use crate::analyzer::{
     Analysis, Suggestion, SuggestionSource, analyze_offline, apply_suggestion_in_place,
 };
 use crate::config::{AcceptShortcut, AppSettings, SettingsStore};
-use crate::context::ipc::{ControlCommand, IpcCallbacks, PtyDraftMessage, PtySuggestionReply};
+use crate::context::ipc::{
+    ControlCommand, IpcCallbacks, PtyApplyReplacement, PtyDraftMessage, PtySuggestionReply,
+    send_pty_apply_replacement,
+};
 use crate::context::{ChatContext, ChatTurn, LiveContextStore, ipc, resolve_active_context};
 use crate::platform::{
     FocusedDraft, ObservedTarget, OsPlatformBackend, OverlayDisplayMode, PlatformBackend,
@@ -203,6 +206,8 @@ pub struct AppState {
     pub pending_commands: Arc<Mutex<Vec<ControlCommand>>>,
     pub pending_pty_drafts: Arc<Mutex<Vec<PtyDraftMessage>>>,
     pub active_pty_session: Option<String>,
+    pub active_pty_reply_endpoint: Option<String>,
+    pub shortcuts_owned_by_pty: bool,
     pub shared_pty_suggestion: Arc<Mutex<Option<(String, PtySuggestionReply)>>>,
     pub platform: Arc<dyn PlatformBackend>,
     pub waker: Option<rune::Waker>,
@@ -317,6 +322,8 @@ impl AppState {
             pending_commands: Arc::new(Mutex::new(Vec::new())),
             pending_pty_drafts: Arc::new(Mutex::new(Vec::new())),
             active_pty_session: None,
+            active_pty_reply_endpoint: None,
+            shortcuts_owned_by_pty: false,
             shared_pty_suggestion: Arc::new(Mutex::new(None)),
             platform,
             waker: None,
@@ -674,7 +681,9 @@ audit it for hidden assumptions".to_string();
     }
 
     pub fn effective_accept_keycap(&self) -> &'static str {
-        if self.effective_accept_accelerator().eq_ignore_ascii_case("tab") {
+        if self.active_pty_session.is_some()
+            || self.effective_accept_accelerator().eq_ignore_ascii_case("tab")
+        {
             "Tab"
         } else {
             AcceptShortcut::CtrlAltEnter.label()
@@ -888,27 +897,59 @@ audit it for hidden assumptions".to_string();
         let rewritten = apply_suggestion_in_place(&self.draft, &sug);
 
         if !composer_only {
-            let Some(ref target) = self.observed_target else {
-                self.status_toast = Some(
-                    "No focused coding-agent input to write to; copied rewritten prompt."
-                        .to_string(),
-                );
-                let _ = crate::platform::write_clipboard_text(&rewritten);
-                return;
-            };
-            match self
-                .platform
-                .apply_text_in_place_verified(&self.privacy, target, &rewritten)
-            {
-                Ok(()) => {
-                    self.observed_target = Some(ObservedTarget {
-                        expected_draft: rewritten.clone(),
-                        ..target.clone()
-                    });
-                }
-                Err(err) => {
-                    self.status_toast = Some(err);
+            if let Some(ref sid) = self.active_pty_session {
+                let Some(ref ep) = self.active_pty_reply_endpoint else {
+                    self.status_toast = Some(
+                        "Wrapped CLI session has no callback endpoint; press Tab inside the terminal."
+                            .to_string(),
+                    );
                     return;
+                };
+                let req = PtyApplyReplacement {
+                    session_id: sid.clone(),
+                    expected_draft: self.draft.clone(),
+                    vague_phrase: sug.vague_phrase.clone(),
+                    suggested_term: sug.suggested_term.clone(),
+                    start: sug.start,
+                    end: sug.end,
+                };
+                match send_pty_apply_replacement(ep, &req) {
+                    Ok(()) => {
+                        if let Some(ref target) = self.observed_target {
+                            self.observed_target = Some(ObservedTarget {
+                                expected_draft: rewritten.clone(),
+                                ..target.clone()
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        self.status_toast = Some(err);
+                        return;
+                    }
+                }
+            } else {
+                let Some(ref target) = self.observed_target else {
+                    self.status_toast = Some(
+                        "No focused coding-agent input to write to; copied rewritten prompt."
+                            .to_string(),
+                    );
+                    let _ = crate::platform::write_clipboard_text(&rewritten);
+                    return;
+                };
+                match self
+                    .platform
+                    .apply_text_in_place_verified(&self.privacy, target, &rewritten)
+                {
+                    Ok(()) => {
+                        self.observed_target = Some(ObservedTarget {
+                            expected_draft: rewritten.clone(),
+                            ..target.clone()
+                        });
+                    }
+                    Err(err) => {
+                        self.status_toast = Some(err);
+                        return;
+                    }
                 }
             }
         }
@@ -1102,28 +1143,36 @@ audit it for hidden assumptions".to_string();
             && self.observed_target.is_some()
             && !self.visible_suggestions().is_empty();
 
-        // Publish top suggestion for any active `megacook run` PTY session so Tab-to-accept
-        // gets AI + offline suggestions immediately over IPC.
+        // Publish top suggestion for any active `megacook run` PTY session ONLY while
+        // observation is active and a non-dismissed suggestion is visibly shown.
         if let Ok(mut slot) = self.shared_pty_suggestion.lock() {
-            *slot = self.active_pty_session.as_ref().and_then(|sid| {
-                self.active_suggestion().map(|sug| {
-                    (
-                        sid.clone(),
-                        PtySuggestionReply {
-                            vague_phrase: sug.vague_phrase,
-                            suggested_term: sug.suggested_term,
-                            start: sug.start,
-                            end: sug.end,
-                        },
-                    )
+            *slot = if should_show {
+                self.active_pty_session.as_ref().and_then(|sid| {
+                    self.active_suggestion().map(|sug| {
+                        (
+                            sid.clone(),
+                            PtySuggestionReply {
+                                vague_phrase: sug.vague_phrase,
+                                suggested_term: sug.suggested_term,
+                                start: sug.start,
+                                end: sug.end,
+                            },
+                        )
+                    })
                 })
-            });
+            } else {
+                None
+            };
         }
 
+        let pty_owns_tab = self.active_pty_session.is_some();
         if should_show {
             self.refresh_phrase_bounds();
             if !self.overlay_visible {
                 self.overlay_visible = true;
+                self.register_overlay_shortcuts();
+            } else if !self.is_wayland && self.shortcuts_owned_by_pty != pty_owns_tab {
+                self.unregister_overlay_shortcuts();
                 self.register_overlay_shortcuts();
             }
             self.position_and_sync_overlay();
@@ -1329,10 +1378,13 @@ audit it for hidden assumptions".to_string();
             return;
         };
 
-        // 1. Accept: on Wayland always bind Ctrl+Alt+Enter once; elsewhere try Tab if configured
-        // and fall back cleanly to Ctrl+Alt+Enter if global Tab fails.
+        // 1. Accept: on Wayland or when a wrapped PTY session owns Tab, never grab bare global
+        // Tab — bind Ctrl+Alt+Enter (Cmd+Alt+Enter on macOS) in the daemon so overlay accept
+        // works without fighting the PTY wrapper's Tab handling.
+        self.shortcuts_owned_by_pty = self.active_pty_session.is_some();
         let mut accept_bound = false;
         if !self.is_wayland
+            && !self.shortcuts_owned_by_pty
             && self.settings_store.settings.shortcuts.accept == AcceptShortcut::Tab
             && let Ok(tab_sc) = "tab".parse::<Shortcut>()
             && let Ok(id) = ah.register_shortcut(tab_sc, |s: &mut AppState, _tx: &mut Tx| {
@@ -1702,6 +1754,7 @@ fn poll_updates(s: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
         if !msg.active || msg.text.trim().is_empty() {
             if s.active_pty_session.as_deref() == Some(msg.session_id.as_str()) {
                 s.active_pty_session = None;
+                s.active_pty_reply_endpoint = None;
                 let _ = s.apply_observed_snapshot(ObservedSnapshot {
                     focused: None,
                     context: None,
@@ -1710,6 +1763,7 @@ fn poll_updates(s: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
             }
         } else {
             s.active_pty_session = Some(msg.session_id.clone());
+            s.active_pty_reply_endpoint = msg.reply_endpoint.clone();
             let ctx = resolve_active_context(Some(&msg.agent), &s.live_ipc);
             let focused = FocusedDraft {
                 app_name: "pty-wrapper".to_string(),

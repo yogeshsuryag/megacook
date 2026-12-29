@@ -431,23 +431,95 @@ pub fn read_range_bounds(
     }
 }
 
+struct ClipboardRestoreGuard(Option<String>);
+impl Drop for ClipboardRestoreGuard {
+    fn drop(&mut self) {
+        if let Some(ref prev) = self.0 {
+            let _ = write_clipboard_text(prev);
+        }
+    }
+}
+
+fn clipboard_has_non_text() -> bool {
+    let out = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        Command::new("wl-paste").arg("--list-types").output().ok()
+    } else {
+        Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
+            .output()
+            .ok()
+    };
+    let Some(out) = out else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let targets = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    targets.lines().any(|line| {
+        let l = line.trim();
+        l.starts_with("image/")
+            || l == "text/uri-list"
+            || l == "x-special/gnome-copied-files"
+            || l == "application/x-kde-cutselection"
+    })
+}
+
+fn read_node_text(conn: &Connection, bus_name: &str, path: &str) -> Option<String> {
+    let text_proxy = Proxy::new(conn, bus_name, path, ATSPI_TEXT).ok()?;
+    let count: i32 = text_proxy.get_property("CharacterCount").ok()?;
+    if !(0..=100_000).contains(&count) {
+        return None;
+    }
+    text_proxy.call("GetText", &(0i32, count)).ok()
+}
+
 pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
     let active = detect_active_window();
     let app_hint = active.as_ref().map(|w| w.app_name.as_str()).unwrap_or("");
     let title_hint = active.as_ref().map(|w| w.window_title.as_str()).unwrap_or("");
 
-    if let Some(conn) = connect_atspi()
-        && let Some((bus_name, path)) = find_focused_accessible(&conn, app_hint, title_hint)
-        && let Ok(edit) = Proxy::new(&conn, bus_name.as_str(), path.as_str(), ATSPI_EDITABLE_TEXT)
+    let conn = connect_atspi();
+    let focused_node = conn
+        .as_ref()
+        .and_then(|c| find_focused_accessible(c, app_hint, title_hint));
+
+    if let (Some(c), Some((bus_name, path))) = (conn.as_ref(), focused_node.as_ref())
+        && let Ok(edit) = Proxy::new(c, bus_name.as_str(), path.as_str(), ATSPI_EDITABLE_TEXT)
         && edit
             .call::<_, _, bool>("SetTextContents", &(new_text,))
             .unwrap_or(false)
     {
-        return Ok(());
+        // Verify the accessibility write actually updated the field.
+        for _ in 0..4 {
+            if read_node_text(c, bus_name, path).as_deref() == Some(new_text) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
-    // Scoped fallback: save clipboard, paste into the verified active window, then restore clipboard.
-    let saved_clipboard = read_clipboard_text();
+    // Never run select-all + paste on terminals or unverified targets.
+    if crate::platform::is_terminal_app_name(app_hint) {
+        return Err(
+            "Refused select-all + paste on terminal; use `megacook run <agent>` for CLI agents."
+                .to_string(),
+        );
+    }
+    let (Some(c), Some((bus_name, path))) = (conn.as_ref(), focused_node.as_ref()) else {
+        return Err(
+            "No verified editable prompt input found for paste fallback.".to_string(),
+        );
+    };
+    if clipboard_has_non_text() {
+        return Err(
+            "Clipboard holds non-text data (image/files); skipped paste fallback to avoid overwriting it."
+                .to_string(),
+        );
+    }
+
+    // RAII guard restores clipboard on BOTH success and failure.
+    let _restore = ClipboardRestoreGuard(read_clipboard_text());
     write_clipboard_text(new_text)?;
     let pasted = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         Command::new("wtype")
@@ -465,14 +537,17 @@ pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
         false
     };
 
-    if pasted {
-        std::thread::sleep(Duration::from_millis(80));
-        if let Some(prev) = saved_clipboard {
-            let _ = write_clipboard_text(&prev);
-        }
-        return Ok(());
+    if !pasted {
+        return Err("AT-SPI2 SetTextContents unavailable and paste helper failed.".to_string());
     }
-    Err("AT-SPI2 SetTextContents unavailable and paste helper failed".to_string())
+
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(35));
+        if read_node_text(c, bus_name, path).as_deref() == Some(new_text) {
+            return Ok(());
+        }
+    }
+    Err("Paste fallback did not change the focused prompt input.".to_string())
 }
 
 pub fn read_clipboard_text() -> Option<String> {

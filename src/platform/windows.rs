@@ -4,11 +4,14 @@
 //! (`CurrentIsPassword()`).
 
 use super::{FocusedDraft, ObservedTarget, PrivacyPolicy, ScreenRect};
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::Duration;
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, SAFEARRAY,
 };
@@ -21,8 +24,8 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationTextRange,
-    IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
     TextUnit_Character, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -320,61 +323,157 @@ fn send_ctrl_chord(vk: VIRTUAL_KEY) {
     }
 }
 
-pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
-    if let Some(uia) = create_uia()
-        && let Ok(focused) = unsafe { uia.GetFocusedElement() }
-    {
-        if unsafe {
-            focused
-                .CurrentIsPassword()
-                .map(|b| b.as_bool())
-                .unwrap_or(false)
-        } {
-            return Err("Refused password field".to_string());
+const CF_BITMAP: u32 = 2;
+const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
+const CF_DIBV5: u32 = 17;
+
+struct ClipboardRestoreGuard(Option<String>);
+impl Drop for ClipboardRestoreGuard {
+    fn drop(&mut self) {
+        if let Some(ref prev) = self.0 {
+            let _ = write_clipboard_text(prev);
         }
-        if let Ok(vp) =
-            unsafe { focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-            && unsafe { vp.SetValue(&BSTR::from(new_text)) }.is_ok()
-        {
-            return Ok(());
+    }
+}
+
+fn clipboard_has_non_text() -> bool {
+    unsafe {
+        IsClipboardFormatAvailable(CF_BITMAP).is_ok()
+            || IsClipboardFormatAvailable(CF_DIB).is_ok()
+            || IsClipboardFormatAvailable(CF_DIBV5).is_ok()
+            || IsClipboardFormatAvailable(CF_HDROP).is_ok()
+    }
+}
+
+fn read_uia_element_text(focused: &IUIAutomationElement) -> Option<String> {
+    if let Ok(vp) =
+        unsafe { focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+        && let Ok(val) = unsafe { vp.CurrentValue() }
+    {
+        return Some(val.to_string());
+    }
+    if let Ok(tp) =
+        unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+        && let Ok(doc) = unsafe { tp.DocumentRange() }
+        && let Ok(txt) = unsafe { doc.GetText(-1) }
+    {
+        return Some(txt.to_string());
+    }
+    None
+}
+
+pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
+    let fg_app = foreground_app_and_title()
+        .map(|(a, _)| a)
+        .unwrap_or_default();
+    let uia = create_uia().ok_or_else(|| "Windows UI Automation unavailable.".to_string())?;
+    let focused = unsafe { uia.GetFocusedElement() }
+        .map_err(|_| "No focused UIA element found.".to_string())?;
+
+    if unsafe {
+        focused
+            .CurrentIsPassword()
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+    } {
+        return Err("Refused password field".to_string());
+    }
+
+    if let Ok(vp) =
+        unsafe { focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+        && unsafe { vp.SetValue(&BSTR::from(new_text)) }.is_ok()
+    {
+        for _ in 0..4 {
+            if read_uia_element_text(&focused).as_deref() == Some(new_text) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
-    // Scoped fallback: save clipboard, select-all + paste into the verified active window, restore.
-    let saved = read_clipboard_text();
+    if crate::platform::is_terminal_app_name(&fg_app) {
+        return Err(
+            "Refused select-all + paste on terminal; use `megacook run <agent>` for CLI agents."
+                .to_string(),
+        );
+    }
+    if clipboard_has_non_text() {
+        return Err(
+            "Clipboard holds non-text data (image/files); skipped paste fallback to avoid overwriting it."
+                .to_string(),
+        );
+    }
+
+    let _restore = ClipboardRestoreGuard(read_clipboard_text());
     write_clipboard_text(new_text)?;
     send_ctrl_chord(VIRTUAL_KEY(0x41)); // Ctrl+A
     std::thread::sleep(Duration::from_millis(20));
     send_ctrl_chord(VIRTUAL_KEY(0x56)); // Ctrl+V
-    std::thread::sleep(Duration::from_millis(80));
-    if let Some(prev) = saved {
-        let _ = write_clipboard_text(&prev);
+
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(35));
+        if read_uia_element_text(&focused).as_deref() == Some(new_text) {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err("Paste fallback did not change the focused prompt input.".to_string())
 }
 
 pub fn read_clipboard_text() -> Option<String> {
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+                if len > 200_000 {
+                    break;
+                }
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(hglobal);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
 }
 
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
-    let mut child = Command::new("clip")
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn clip: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| format!("write clip: {e}"))?;
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let bytes_len = wide.len() * std::mem::size_of::<u16>();
+
+    unsafe {
+        OpenClipboard(None).map_err(|e| format!("OpenClipboard failed: {e}"))?;
+        let res = (|| {
+            EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+            let hglobal = GlobalAlloc(GMEM_MOVEABLE, bytes_len)
+                .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+            let ptr = GlobalLock(hglobal) as *mut u16;
+            if ptr.is_null() {
+                return Err("GlobalLock returned null".to_string());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hglobal);
+            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hglobal.0)))
+                .map_err(|e| format!("SetClipboardData failed: {e}"))?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        res
     }
-    let _ = child.wait();
-    Ok(())
 }
 
 pub fn probe_accessibility_status() -> (bool, String) {

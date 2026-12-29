@@ -360,27 +360,87 @@ pub fn read_range_bounds(
     bounds.filter(|r| r.is_valid())
 }
 
+struct ClipboardRestoreGuard(Option<String>);
+impl Drop for ClipboardRestoreGuard {
+    fn drop(&mut self) {
+        if let Some(ref prev) = self.0 {
+            let _ = write_clipboard_text(prev);
+        }
+    }
+}
+
+fn clipboard_has_non_text() -> bool {
+    let Ok(out) = Command::new("osascript")
+        .args(["-e", "clipboard info"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let info = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    info.contains("pngf")
+        || info.contains("tiff")
+        || info.contains("jpeg")
+        || info.contains("furl")
+        || info.contains("alias")
+}
+
+fn read_focused_ax_text() -> Option<String> {
+    let focused = copy_focused_element()?;
+    if is_secure_field(focused) {
+        unsafe { CFRelease(focused) };
+        return None;
+    }
+    let txt = copy_ax_string(focused, "AXValue");
+    unsafe { CFRelease(focused) };
+    txt
+}
+
 pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
-    if let Some(focused) = copy_focused_element() {
-        if is_secure_field(focused) {
-            unsafe { CFRelease(focused) };
-            return Err("Refused password field".to_string());
-        }
-        let val_key = cf_str("AXValue");
-        let val_str = cf_str(new_text);
-        let set_err = unsafe { AXUIElementSetAttributeValue(focused, val_key, val_str) };
-        unsafe {
-            CFRelease(val_key);
-            CFRelease(val_str);
-            CFRelease(focused);
-        }
-        if set_err == K_AX_ERROR_SUCCESS {
-            return Ok(());
+    let app_name = frontmost_app_and_title()
+        .map(|(a, _)| a)
+        .unwrap_or_default();
+
+    let focused = copy_focused_element()
+        .ok_or_else(|| "No focused macOS AX element found.".to_string())?;
+    if is_secure_field(focused) {
+        unsafe { CFRelease(focused) };
+        return Err("Refused password field".to_string());
+    }
+
+    let val_key = cf_str("AXValue");
+    let val_str = cf_str(new_text);
+    let set_err = unsafe { AXUIElementSetAttributeValue(focused, val_key, val_str) };
+    unsafe {
+        CFRelease(val_key);
+        CFRelease(val_str);
+        CFRelease(focused);
+    }
+    if set_err == K_AX_ERROR_SUCCESS {
+        for _ in 0..4 {
+            if read_focused_ax_text().as_deref() == Some(new_text) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
-    // Scoped fallback: save clipboard, Cmd+A + Cmd+V into verified frontmost app, restore clipboard.
-    let saved = read_clipboard_text();
+    if crate::platform::is_terminal_app_name(&app_name) {
+        return Err(
+            "Refused select-all + paste on terminal; use `megacook run <agent>` for CLI agents."
+                .to_string(),
+        );
+    }
+    if clipboard_has_non_text() {
+        return Err(
+            "Clipboard holds non-text data (image/files); skipped paste fallback to avoid overwriting it."
+                .to_string(),
+        );
+    }
+
+    let _restore = ClipboardRestoreGuard(read_clipboard_text());
     write_clipboard_text(new_text)?;
     let paste_script = r#"tell application "System Events"
         keystroke "a" using command down
@@ -391,14 +451,17 @@ pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
         .args(["-e", paste_script])
         .status()
         .is_ok_and(|s| s.success());
-    if pasted {
-        std::thread::sleep(Duration::from_millis(80));
-        if let Some(prev) = saved {
-            let _ = write_clipboard_text(&prev);
-        }
-        return Ok(());
+    if !pasted {
+        return Err("AXValue replacement failed and osascript paste fallback failed.".to_string());
     }
-    Err("AXValue replacement failed and osascript paste fallback failed".to_string())
+
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(35));
+        if read_focused_ax_text().as_deref() == Some(new_text) {
+            return Ok(());
+        }
+    }
+    Err("Paste fallback did not change the focused prompt input.".to_string())
 }
 
 pub fn read_clipboard_text() -> Option<String> {

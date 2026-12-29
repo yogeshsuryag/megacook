@@ -90,6 +90,11 @@ pub fn is_usable_screen_rect(rect: &ScreenRect, is_wayland: bool) -> bool {
 
 /// Decide between inline ghost text and the fallback strip based on user preference,
 /// terminal detection, caret-at-line-end check, and usable screen coordinates.
+pub fn is_terminal_app_name(app_name: &str) -> bool {
+    let app_l = app_name.to_lowercase();
+    app_l == "pty-wrapper" || TERMINAL_APPS.iter().any(|t| app_l.contains(t))
+}
+
 pub fn select_overlay_mode(
     focused: Option<&FocusedDraft>,
     preference: GhostModePreference,
@@ -107,9 +112,7 @@ pub fn select_overlay_mode_for_env(
         return OverlayDisplayMode::FallbackStrip;
     }
     if let Some(draft) = focused {
-        let app_l = draft.app_name.to_lowercase();
-        let is_terminal_app = app_l == "pty-wrapper"
-            || TERMINAL_APPS.iter().any(|t| app_l.contains(t));
+        let is_terminal_app = is_terminal_app_name(&draft.app_name);
         if !is_terminal_app
             && is_caret_at_line_end(&draft.text, draft.caret_offset)
             && let Some(ref rect) = draft.caret_bounds
