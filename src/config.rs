@@ -6,13 +6,18 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Canonical agent metadata used by Settings, PrivacyPolicy, and Doctor.
+/// Canonical agent metadata used by Settings, PrivacyPolicy, PTY Wrapper, and Doctor.
 pub struct AgentDescriptor {
     pub id: &'static str,
     pub label: &'static str,
     pub description: &'static str,
     pub default_enabled: bool,
+    /// True if this agent has a terminal CLI/TUI form supported by `megacook run`.
     pub is_terminal_agent: bool,
+    /// True if this agent has a GUI desktop/web form observed via OS accessibility.
+    pub has_gui: bool,
+    /// CLI executable names for `megacook run` and optional shell shims.
+    pub cli_binaries: &'static [&'static str],
     pub match_patterns: &'static [&'static str],
 }
 
@@ -20,49 +25,61 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
     AgentDescriptor {
         id: "cursor",
         label: "Cursor",
-        description: "Shows inline ghost suggestions right in the prompt box",
+        description: "Inline ghost in Cursor IDE · PTY wrapper for cursor-agent CLI",
         default_enabled: true,
-        is_terminal_agent: false,
+        is_terminal_agent: true,
+        has_gui: true,
+        cli_binaries: &["cursor-agent", "agent"],
         match_patterns: &["cursor"],
     },
     AgentDescriptor {
         id: "codex",
         label: "Codex",
-        description: "Shows a compact suggestion strip above the terminal prompt",
+        description: "Inline ghost in Codex desktop app · PTY wrapper for codex CLI",
         default_enabled: true,
         is_terminal_agent: true,
+        has_gui: true,
+        cli_binaries: &["codex"],
         match_patterns: &["codex"],
     },
     AgentDescriptor {
         id: "grok-build",
         label: "Grok Build",
-        description: "Shows a compact suggestion strip above the terminal prompt",
+        description: "Inline ghost in Grok Build app · PTY wrapper for grok CLI",
         default_enabled: true,
         is_terminal_agent: true,
+        has_gui: true,
+        cli_binaries: &["grok"],
         match_patterns: &["grok"],
     },
     AgentDescriptor {
         id: "opencode",
         label: "opencode",
-        description: "Shows a compact suggestion strip above the terminal prompt",
+        description: "Inline ghost in OpenCode desktop · PTY wrapper for opencode TUI",
         default_enabled: true,
         is_terminal_agent: true,
+        has_gui: true,
+        cli_binaries: &["opencode"],
         match_patterns: &["opencode"],
     },
     AgentDescriptor {
         id: "t3code",
         label: "t3code",
-        description: "Shows inline ghost suggestions right in the prompt box",
+        description: "Inline ghost suggestions in T3 Code desktop and web apps",
         default_enabled: true,
         is_terminal_agent: false,
+        has_gui: true,
+        cli_binaries: &[],
         match_patterns: &["t3code", "t3 code"],
     },
     AgentDescriptor {
         id: "antigravity",
         label: "Antigravity",
-        description: "Shows inline ghost suggestions right in the prompt box",
+        description: "Inline ghost in Antigravity IDE · PTY wrapper for agy CLI",
         default_enabled: true,
-        is_terminal_agent: false,
+        is_terminal_agent: true,
+        has_gui: true,
+        cli_binaries: &["agy"],
         match_patterns: &["antigravity", "agy"],
     },
 ];

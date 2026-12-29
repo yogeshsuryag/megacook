@@ -1,20 +1,55 @@
-//! macOS Accessibility (AXUIElement) live draft reader & in-place text replacement.
+//! macOS Accessibility (AXUIElement) live draft reader, caret/range bounds, & verified replacement.
 //! Requires macOS Accessibility permission (System Settings -> Privacy & Security -> Accessibility).
 //! Allowlist is checked BEFORE reading any AX text, and both AXRole and AXSubrole are checked
 //! to refuse AXSecureTextField (password inputs).
 
-use super::{FocusedDraft, PrivacyPolicy};
+use super::{FocusedDraft, ObservedTarget, PrivacyPolicy, ScreenRect};
 use std::ffi::c_void;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
 type AXUIElementRef = *const c_void;
+type AXValueRef = *const c_void;
 type AXError = i32;
+type AXValueType = u32;
 
 const K_AX_ERROR_SUCCESS: AXError = 0;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_AX_VALUE_CGPOINT_TYPE: AXValueType = 1;
+const K_AX_VALUE_CGSIZE_TYPE: AXValueType = 2;
+const K_AX_VALUE_CGRECT_TYPE: AXValueType = 3;
+const K_AX_VALUE_CFRANGE_TYPE: AXValueType = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CFRange {
+    location: isize,
+    length: isize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -25,11 +60,23 @@ unsafe extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> AXError;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: AXUIElementRef,
+        parameterized_attribute: CFStringRef,
+        parameter: CFTypeRef,
+        result: *mut CFTypeRef,
+    ) -> AXError;
     fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
         value: CFTypeRef,
     ) -> AXError;
+    fn AXValueCreate(the_type: AXValueType, value_ptr: *const c_void) -> AXValueRef;
+    fn AXValueGetValue(
+        value: AXValueRef,
+        the_type: AXValueType,
+        value_ptr: *mut c_void,
+    ) -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -82,7 +129,7 @@ fn cf_to_string(cf: CFTypeRef) -> Option<String> {
     String::from_utf8(buf[..end].to_vec()).ok()
 }
 
-fn copy_ax_string(el: AXUIElementRef, attr: &str) -> Option<String> {
+fn copy_ax_attr(el: AXUIElementRef, attr: &str) -> Option<CFTypeRef> {
     let key = cf_str(attr);
     if key.is_null() {
         return None;
@@ -93,9 +140,108 @@ fn copy_ax_string(el: AXUIElementRef, attr: &str) -> Option<String> {
     if err != K_AX_ERROR_SUCCESS || val.is_null() {
         return None;
     }
+    Some(val)
+}
+
+fn copy_ax_string(el: AXUIElementRef, attr: &str) -> Option<String> {
+    let val = copy_ax_attr(el, attr)?;
     let out = cf_to_string(val);
     unsafe { CFRelease(val) };
     out
+}
+
+fn ax_element_rect(el: AXUIElementRef) -> Option<ScreenRect> {
+    let pos_val = copy_ax_attr(el, "AXPosition")?;
+    let mut pt = CGPoint::default();
+    let pos_ok = unsafe {
+        AXValueGetValue(
+            pos_val,
+            K_AX_VALUE_CGPOINT_TYPE,
+            (&mut pt as *mut CGPoint).cast(),
+        )
+    };
+    unsafe { CFRelease(pos_val) };
+    if !pos_ok {
+        return None;
+    }
+
+    let size_val = copy_ax_attr(el, "AXSize")?;
+    let mut sz = CGSize::default();
+    let size_ok = unsafe {
+        AXValueGetValue(
+            size_val,
+            K_AX_VALUE_CGSIZE_TYPE,
+            (&mut sz as *mut CGSize).cast(),
+        )
+    };
+    unsafe { CFRelease(size_val) };
+    if !size_ok || sz.width <= 0.0 || sz.height <= 0.0 {
+        return None;
+    }
+
+    Some(ScreenRect {
+        x: pt.x as f32,
+        y: pt.y as f32,
+        width: sz.width as f32,
+        height: sz.height as f32,
+    })
+}
+
+fn ax_selected_range(el: AXUIElementRef) -> Option<CFRange> {
+    let val = copy_ax_attr(el, "AXSelectedTextRange")?;
+    let mut range = CFRange::default();
+    let ok = unsafe {
+        AXValueGetValue(
+            val,
+            K_AX_VALUE_CFRANGE_TYPE,
+            (&mut range as *mut CFRange).cast(),
+        )
+    };
+    unsafe { CFRelease(val) };
+    ok.then_some(range)
+}
+
+fn ax_bounds_for_range(el: AXUIElementRef, location: isize, length: isize) -> Option<ScreenRect> {
+    let range = CFRange {
+        location: location.max(0),
+        length: length.max(0),
+    };
+    let param = unsafe { AXValueCreate(K_AX_VALUE_CFRANGE_TYPE, (&range as *const CFRange).cast()) };
+    if param.is_null() {
+        return None;
+    }
+    let key = cf_str("AXBoundsForRange");
+    if key.is_null() {
+        unsafe { CFRelease(param) };
+        return None;
+    }
+    let mut result: CFTypeRef = std::ptr::null();
+    let err = unsafe { AXUIElementCopyParameterizedAttributeValue(el, key, param, &mut result) };
+    unsafe {
+        CFRelease(key);
+        CFRelease(param);
+    }
+    if err != K_AX_ERROR_SUCCESS || result.is_null() {
+        return None;
+    }
+    let mut rect = CGRect::default();
+    let ok = unsafe {
+        AXValueGetValue(
+            result,
+            K_AX_VALUE_CGRECT_TYPE,
+            (&mut rect as *mut CGRect).cast(),
+        )
+    };
+    unsafe { CFRelease(result) };
+    if !ok || rect.size.height <= 0.0 {
+        return None;
+    }
+    Some(ScreenRect {
+        x: rect.origin.x as f32,
+        y: rect.origin.y as f32,
+        width: rect.size.width as f32,
+        height: rect.size.height as f32,
+    })
 }
 
 fn is_secure_field(el: AXUIElementRef) -> bool {
@@ -125,6 +271,19 @@ fn frontmost_app_and_title() -> Option<(String, String)> {
     (!app.is_empty()).then_some((app, title))
 }
 
+fn copy_focused_element() -> Option<AXUIElementRef> {
+    if !unsafe { AXIsProcessTrusted() } {
+        return None;
+    }
+    let sys = unsafe { AXUIElementCreateSystemWide() };
+    if sys.is_null() {
+        return None;
+    }
+    let focused = copy_ax_attr(sys, "AXFocusedUIElement");
+    unsafe { CFRelease(sys) };
+    focused
+}
+
 pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
     if !unsafe { AXIsProcessTrusted() } {
         return None;
@@ -133,27 +292,34 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
     let (app_name, window_title) = frontmost_app_and_title()?;
     let agent_id = policy.match_allowed_agent(&app_name, &window_title)?;
 
-    let sys = unsafe { AXUIElementCreateSystemWide() };
-    if sys.is_null() {
-        return None;
-    }
-    let focused_key = cf_str("AXFocusedUIElement");
-    let mut focused: CFTypeRef = std::ptr::null();
-    let err = unsafe { AXUIElementCopyAttributeValue(sys, focused_key, &mut focused) };
-    unsafe {
-        CFRelease(focused_key);
-        CFRelease(sys);
-    }
-    if err != K_AX_ERROR_SUCCESS || focused.is_null() {
-        return None;
-    }
-
+    let focused = copy_focused_element()?;
     if is_secure_field(focused) {
         unsafe { CFRelease(focused) };
         return None;
     }
 
     let text = copy_ax_string(focused, "AXValue");
+    let anchor = ax_element_rect(focused);
+    let sel_range = ax_selected_range(focused);
+    let caret_offset = sel_range.and_then(|r| usize::try_from(r.location).ok());
+    let caret_bounds = sel_range.and_then(|r| {
+        if r.location > 0 {
+            ax_bounds_for_range(focused, r.location - 1, 1).map(|b| ScreenRect {
+                x: b.x + b.width,
+                y: b.y,
+                width: 1.5,
+                height: b.height,
+            })
+        } else {
+            ax_bounds_for_range(focused, 0, 0).map(|b| ScreenRect {
+                x: b.x,
+                y: b.y,
+                width: 1.5,
+                height: b.height,
+            })
+        }
+    });
+
     unsafe { CFRelease(focused) };
 
     Some(FocusedDraft {
@@ -161,44 +327,78 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
         agent_id,
         window_title,
         text: text?,
-        anchor: None,
-        caret_bounds: None,
-        caret_offset: None,
+        anchor,
+        caret_bounds,
+        caret_offset,
         can_replace_in_place: true,
     })
 }
 
+/// Query macOS `AXBoundsForRange` for `char_start..char_end` in the focused allowlisted input.
+pub fn read_range_bounds(
+    policy: &PrivacyPolicy,
+    target: &ObservedTarget,
+    char_start: usize,
+    char_end: usize,
+) -> Option<ScreenRect> {
+    let (app_name, window_title) = frontmost_app_and_title()?;
+    let agent_id = policy.match_allowed_agent(&app_name, &window_title)?;
+    if agent_id != target.agent_id || app_name != target.app_name {
+        return None;
+    }
+    let focused = copy_focused_element()?;
+    if is_secure_field(focused) {
+        unsafe { CFRelease(focused) };
+        return None;
+    }
+    let bounds = ax_bounds_for_range(
+        focused,
+        char_start as isize,
+        char_end.saturating_sub(char_start) as isize,
+    );
+    unsafe { CFRelease(focused) };
+    bounds.filter(|r| r.is_valid())
+}
+
 pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
-    if unsafe { AXIsProcessTrusted() } {
-        let sys = unsafe { AXUIElementCreateSystemWide() };
-        if !sys.is_null() {
-            let focused_key = cf_str("AXFocusedUIElement");
-            let mut focused: CFTypeRef = std::ptr::null();
-            let err = unsafe { AXUIElementCopyAttributeValue(sys, focused_key, &mut focused) };
-            unsafe {
-                CFRelease(focused_key);
-                CFRelease(sys);
-            }
-            if err == K_AX_ERROR_SUCCESS && !focused.is_null() {
-                if is_secure_field(focused) {
-                    unsafe { CFRelease(focused) };
-                    return Err("Refused password field".to_string());
-                }
-                let val_key = cf_str("AXValue");
-                let val_str = cf_str(new_text);
-                let set_err = unsafe { AXUIElementSetAttributeValue(focused, val_key, val_str) };
-                unsafe {
-                    CFRelease(val_key);
-                    CFRelease(val_str);
-                    CFRelease(focused);
-                }
-                if set_err == K_AX_ERROR_SUCCESS {
-                    return Ok(());
-                }
-            }
+    if let Some(focused) = copy_focused_element() {
+        if is_secure_field(focused) {
+            unsafe { CFRelease(focused) };
+            return Err("Refused password field".to_string());
+        }
+        let val_key = cf_str("AXValue");
+        let val_str = cf_str(new_text);
+        let set_err = unsafe { AXUIElementSetAttributeValue(focused, val_key, val_str) };
+        unsafe {
+            CFRelease(val_key);
+            CFRelease(val_str);
+            CFRelease(focused);
+        }
+        if set_err == K_AX_ERROR_SUCCESS {
+            return Ok(());
         }
     }
-    write_clipboard_text(new_text)
+
+    // Scoped fallback: save clipboard, Cmd+A + Cmd+V into verified frontmost app, restore clipboard.
+    let saved = read_clipboard_text();
+    write_clipboard_text(new_text)?;
+    let paste_script = r#"tell application "System Events"
+        keystroke "a" using command down
+        delay 0.02
+        keystroke "v" using command down
+    end tell"#;
+    let pasted = Command::new("osascript")
+        .args(["-e", paste_script])
+        .status()
+        .is_ok_and(|s| s.success());
+    if pasted {
+        std::thread::sleep(Duration::from_millis(80));
+        if let Some(prev) = saved {
+            let _ = write_clipboard_text(&prev);
+        }
+        return Ok(());
+    }
+    Err("AXValue replacement failed and osascript paste fallback failed".to_string())
 }
 
 pub fn read_clipboard_text() -> Option<String> {
@@ -223,12 +423,9 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
 }
 
 pub fn probe_accessibility_status() -> (bool, String) {
-    let trusted = Command::new("osascript")
-        .args(["-e", "tell application \"System Events\" to get name of first process whose frontmost is true"])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let trusted = unsafe { AXIsProcessTrusted() };
     if trusted {
-        (true, "macOS Accessibility automation permitted".to_string())
+        (true, "macOS Accessibility permission granted".to_string())
     } else {
         (
             false,

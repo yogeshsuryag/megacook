@@ -22,7 +22,10 @@ dirs = "6.0"
 rusqlite = { version = "0.34", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+crossterm = "0.28"
+portable-pty = "0.9"
 ureq = { version = "3.0", default-features = false }
+vt100 = "0.15"
 
 rune = { git = "https://github.com/anomalyco/rune", rev = "7343e40195d58494c4e26570f4f132cbe945d45c", default-features = false, features = [
     "accessibility",
@@ -65,6 +68,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Com",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_Ole",
     "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

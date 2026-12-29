@@ -7,6 +7,7 @@ VERSION="latest"
 LOCAL_DIR=""
 ZIP_FILE=""
 INSTALL_HOOKS=1
+INSTALL_SHIMS=0
 
 usage() {
   cat <<'EOF'
@@ -22,6 +23,7 @@ Options:
   --zip <file>       Extract and build from a megacook source zip
   --prefix <dir>     Install directory for the binary (default: ~/.local/bin)
   --no-hooks         Skip running 'megacook install --agent all'
+  --with-shims       Install opt-in PTY wrapper shims for codex, cursor-agent, grok, agy, opencode
   -h, --help         Show this help
 EOF
 }
@@ -34,6 +36,7 @@ while [[ $# -gt 0 ]]; do
     --zip) ZIP_FILE="$2"; shift 2 ;;
     --prefix) PREFIX="$2"; shift 2 ;;
     --no-hooks) INSTALL_HOOKS=0; shift ;;
+    --with-shims) INSTALL_SHIMS=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
@@ -128,6 +131,11 @@ export PATH="$PREFIX:$PATH"
 if [[ "$INSTALL_HOOKS" -eq 1 ]]; then
   echo "Configuring coding-agent hooks and prompt skill..."
   "$PREFIX/megacook" install --agent all || true
+fi
+
+if [[ "$INSTALL_SHIMS" -eq 1 ]]; then
+  echo "Installing opt-in CLI PTY wrapper shims..."
+  "$PREFIX/megacook" shim install || true
 fi
 
 echo ""

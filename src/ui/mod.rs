@@ -22,7 +22,7 @@ use crate::analyzer::{
     Analysis, Suggestion, SuggestionSource, analyze_offline, apply_suggestion_in_place,
 };
 use crate::config::{AcceptShortcut, AppSettings, SettingsStore};
-use crate::context::ipc::ControlCommand;
+use crate::context::ipc::{ControlCommand, IpcCallbacks, PtyDraftMessage, PtySuggestionReply};
 use crate::context::{ChatContext, ChatTurn, LiveContextStore, ipc, resolve_active_context};
 use crate::platform::{
     FocusedDraft, ObservedTarget, OsPlatformBackend, OverlayDisplayMode, PlatformBackend,
@@ -201,6 +201,9 @@ pub struct AppState {
     pub live_ipc: LiveContextStore,
     pub shared_observation: Arc<Mutex<Option<ObservedSnapshot>>>,
     pub pending_commands: Arc<Mutex<Vec<ControlCommand>>>,
+    pub pending_pty_drafts: Arc<Mutex<Vec<PtyDraftMessage>>>,
+    pub active_pty_session: Option<String>,
+    pub shared_pty_suggestion: Arc<Mutex<Option<(String, PtySuggestionReply)>>>,
     pub platform: Arc<dyn PlatformBackend>,
     pub waker: Option<rune::Waker>,
     pub app_handle: Option<AppHandle<AppState>>,
@@ -312,6 +315,9 @@ impl AppState {
             live_ipc,
             shared_observation: Arc::new(Mutex::new(None)),
             pending_commands: Arc::new(Mutex::new(Vec::new())),
+            pending_pty_drafts: Arc::new(Mutex::new(Vec::new())),
+            active_pty_session: None,
+            shared_pty_suggestion: Arc::new(Mutex::new(None)),
             platform,
             waker: None,
             app_handle: None,
@@ -1096,6 +1102,24 @@ audit it for hidden assumptions".to_string();
             && self.observed_target.is_some()
             && !self.visible_suggestions().is_empty();
 
+        // Publish top suggestion for any active `megacook run` PTY session so Tab-to-accept
+        // gets AI + offline suggestions immediately over IPC.
+        if let Ok(mut slot) = self.shared_pty_suggestion.lock() {
+            *slot = self.active_pty_session.as_ref().and_then(|sid| {
+                self.active_suggestion().map(|sug| {
+                    (
+                        sid.clone(),
+                        PtySuggestionReply {
+                            vague_phrase: sug.vague_phrase,
+                            suggested_term: sug.suggested_term,
+                            start: sug.start,
+                            end: sug.end,
+                        },
+                    )
+                })
+            });
+        }
+
         if should_show {
             self.refresh_phrase_bounds();
             if !self.overlay_visible {
@@ -1460,17 +1484,33 @@ fn setup_background_observers(s: &mut AppState, waker: rune::Waker) {
     }
     let live_ipc = s.live_ipc.clone();
     let pending_cmds = Arc::clone(&s.pending_commands);
+    let pending_pty = Arc::clone(&s.pending_pty_drafts);
+    let shared_pty_sug = Arc::clone(&s.shared_pty_suggestion);
     let waker_hook = waker.clone();
     let waker_cmd = waker.clone();
-    ipc::start_listener_with_callbacks(
+    let waker_pty = waker.clone();
+    ipc::start_listener_full(
         live_ipc.clone(),
-        Arc::new(move || waker_hook()),
-        Arc::new(move |cmd| {
-            let mut g = pending_cmds.lock().unwrap_or_else(|e| e.into_inner());
-            g.push(cmd);
-            drop(g);
-            waker_cmd();
-        }),
+        IpcCallbacks {
+            on_hook: Arc::new(move || waker_hook()),
+            on_command: Arc::new(move |cmd| {
+                let mut g = pending_cmds.lock().unwrap_or_else(|e| e.into_inner());
+                g.push(cmd);
+                drop(g);
+                waker_cmd();
+            }),
+            on_pty_draft: Arc::new(move |msg| {
+                let mut g = pending_pty.lock().unwrap_or_else(|e| e.into_inner());
+                g.push(msg);
+                drop(g);
+                waker_pty();
+            }),
+            query_pty_suggestion: Arc::new(move |session_id| {
+                let g = shared_pty_sug.lock().ok()?;
+                let (sid, reply) = g.as_ref()?;
+                (sid == session_id).then(|| reply.clone())
+            }),
+        },
     );
 
     spawn_observer_thread(
@@ -1649,6 +1689,45 @@ fn poll_updates(s: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
     for cmd in cmds {
         s.handle_control_command(cmd);
         dirty = true;
+    }
+
+    let pty_msgs: Vec<PtyDraftMessage> = {
+        let mut g = s
+            .pending_pty_drafts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
+    };
+    for msg in pty_msgs {
+        if !msg.active || msg.text.trim().is_empty() {
+            if s.active_pty_session.as_deref() == Some(msg.session_id.as_str()) {
+                s.active_pty_session = None;
+                let _ = s.apply_observed_snapshot(ObservedSnapshot {
+                    focused: None,
+                    context: None,
+                });
+                dirty = true;
+            }
+        } else {
+            s.active_pty_session = Some(msg.session_id.clone());
+            let ctx = resolve_active_context(Some(&msg.agent), &s.live_ipc);
+            let focused = FocusedDraft {
+                app_name: "pty-wrapper".to_string(),
+                agent_id: msg.agent,
+                window_title: format!("megacook run ({})", msg.session_id),
+                text: msg.text,
+                anchor: None,
+                caret_bounds: None,
+                caret_offset: msg.caret_offset,
+                can_replace_in_place: true,
+            };
+            if s.apply_observed_snapshot(ObservedSnapshot {
+                focused: Some(focused),
+                context: ctx,
+            }) {
+                dirty = true;
+            }
+        }
     }
 
     let next_obs = s

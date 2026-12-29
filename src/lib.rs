@@ -6,5 +6,6 @@ pub mod config;
 pub mod context;
 pub mod doctor;
 pub mod platform;
+pub mod pty_wrapper;
 pub mod ui;
 pub mod vocab;

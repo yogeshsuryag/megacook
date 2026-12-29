@@ -8,6 +8,7 @@ use megacook::context::ipc::{ControlCommand, send_control_command};
 use megacook::doctor;
 use megacook::context::{LiveContextStore, resolve_active_context};
 use megacook::platform;
+use megacook::pty_wrapper;
 use megacook::ui;
 use megacook::vocab::VocabStore;
 
@@ -40,6 +41,22 @@ struct Cli {
 enum Commands {
     /// Launch only the non-focus-stealing floating suggestion overlay.
     Overlay,
+    /// Run a coding agent CLI inside a transparent PTY wrapper (live prompt reading + Tab accept).
+    Run {
+        /// Agent name or CLI binary (codex, cursor-agent, grok, agy, opencode).
+        agent: String,
+        /// Optional explicit executable path override.
+        #[arg(long)]
+        bin: Option<String>,
+        /// Arguments forwarded transparently to the wrapped agent CLI.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Manage optional opt-in shell shims that wrap CLI coding agents via `megacook run`.
+    Shim {
+        #[command(subcommand)]
+        action: ShimAction,
+    },
     /// Open the native Settings window directly.
     Settings,
     /// Open the native Composer prefilled from clipboard (ideal for terminal CLIs).
@@ -119,6 +136,16 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum ShimAction {
+    /// Install opt-in wrapper shims for codex, cursor-agent, grok, agy, and opencode.
+    Install,
+    /// Remove megacook wrapper shims cleanly.
+    Uninstall,
+    /// Show shim directory and currently installed shims.
+    Status,
+}
+
+#[derive(Subcommand)]
 enum VocabAction {
     /// List all terms in your vocabulary.
     List,
@@ -153,6 +180,16 @@ fn main() {
     match cli.command {
         None => ui::launch_app(false, None),
         Some(Commands::Overlay) => ui::launch_app(true, None),
+        Some(Commands::Run { agent, bin, args }) => {
+            match pty_wrapper::run_wrapped_agent(&agent, bin.as_deref(), &args) {
+                Ok(code) => std::process::exit(code),
+                Err(e) => {
+                    eprintln!("megacook run failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(Commands::Shim { action }) => run_shim_action(action),
         Some(Commands::Settings) => ui::run_app(ui::SurfaceMode::SettingsWindow),
         Some(Commands::Actions) => run_control_cmd(ControlCommand::ToggleActionMenu),
         Some(Commands::Doctor { project, json }) => run_doctor(project, json),
@@ -357,5 +394,49 @@ fn run_doctor(project: bool, json: bool) {
     }
     if report.has_failures() {
         std::process::exit(1);
+    }
+}
+
+fn run_shim_action(action: ShimAction) {
+    let dir = pty_wrapper::default_shims_dir();
+    match action {
+        ShimAction::Install => match pty_wrapper::install_shims(&dir) {
+            Ok(written) => {
+                println!(
+                    "Installed {} CLI wrapper shims in {}:",
+                    written.len(),
+                    dir.display()
+                );
+                for p in &written {
+                    println!("  {}", p.display());
+                }
+                #[cfg(windows)]
+                println!("\nPrepend to PATH in PowerShell to enable:\n  $env:Path = \"{};$env:Path\"", dir.display());
+                #[cfg(not(windows))]
+                println!("\nPrepend to PATH in your shell rc to enable:\n  export PATH=\"{}:$PATH\"", dir.display());
+            }
+            Err(e) => {
+                eprintln!("Failed to install shims: {e}");
+                std::process::exit(1);
+            }
+        },
+        ShimAction::Uninstall => match pty_wrapper::uninstall_shims(&dir) {
+            Ok(removed) => {
+                println!("Removed {} shims from {}.", removed.len(), dir.display());
+            }
+            Err(e) => {
+                eprintln!("Failed to uninstall shims: {e}");
+                std::process::exit(1);
+            }
+        },
+        ShimAction::Status => {
+            let installed = pty_wrapper::installed_shims(&dir);
+            println!("Shims directory: {}", dir.display());
+            if installed.is_empty() {
+                println!("No shims installed (run `megacook shim install` to opt in).");
+            } else {
+                println!("Installed shims: {}", installed.join(", "));
+            }
+        }
     }
 }

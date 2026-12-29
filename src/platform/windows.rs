@@ -1,23 +1,33 @@
-//! Windows UI Automation live draft reader & in-place text replacement.
+//! Windows UI Automation live draft reader, caret/range bounds, & verified in-place replacement.
 //! Checks allowlist against both executable name and window title BEFORE reading any text,
 //! uses `IUIAutomation` (`ValuePattern` / `TextPattern`), and refuses password fields
 //! (`CurrentIsPassword()`).
 
-use super::{FocusedDraft, PrivacyPolicy, ScreenRect};
+use super::{FocusedDraft, ObservedTarget, PrivacyPolicy, ScreenRect};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, SAFEARRAY,
+};
+use windows::Win32::System::Ole::{
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayUnaccessData,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationValuePattern,
-    UIA_TextPatternId, UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationTextRange,
+    IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+    TextUnit_Character, UIA_TextPatternId, UIA_ValuePatternId,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
@@ -74,6 +84,109 @@ fn create_uia() -> Option<IUIAutomation> {
     }
 }
 
+/// Extract the first `[x, y, width, height]` rectangle from a UIA `SAFEARRAY` of `f64`.
+fn first_rect_from_safearray(psa: *mut SAFEARRAY) -> Option<ScreenRect> {
+    if psa.is_null() {
+        return None;
+    }
+    unsafe {
+        let lb = SafeArrayGetLBound(psa, 1).ok();
+        let ub = SafeArrayGetUBound(psa, 1).ok();
+        let mut out = None;
+        if let (Some(l), Some(u)) = (lb, ub) {
+            let count = (u - l + 1).max(0) as usize;
+            if count >= 4 {
+                let mut ptr = std::ptr::null_mut();
+                if SafeArrayAccessData(psa, &mut ptr).is_ok() && !ptr.is_null() {
+                    let slice = std::slice::from_raw_parts(ptr as *const f64, count);
+                    let (x, y, w, h) = (
+                        slice[0] as f32,
+                        slice[1] as f32,
+                        slice[2] as f32,
+                        slice[3] as f32,
+                    );
+                    if w >= 0.0 && h > 0.0 {
+                        out = Some(ScreenRect {
+                            x,
+                            y,
+                            width: w,
+                            height: h,
+                        });
+                    }
+                    let _ = SafeArrayUnaccessData(psa);
+                }
+            }
+        }
+        let _ = SafeArrayDestroy(psa);
+        out
+    }
+}
+
+fn range_first_rect(range: &IUIAutomationTextRange) -> Option<ScreenRect> {
+    let psa = unsafe { range.GetBoundingRectangles().ok()? };
+    first_rect_from_safearray(psa)
+}
+
+fn read_text_pattern_caret(
+    tp: &IUIAutomationTextPattern,
+) -> (Option<usize>, Option<ScreenRect>) {
+    let Ok(sel_arr) = (unsafe { tp.GetSelection() }) else {
+        return (None, None);
+    };
+    let len = unsafe { sel_arr.Length().unwrap_or(0) };
+    if len <= 0 {
+        return (None, None);
+    }
+    let Ok(sel) = (unsafe { sel_arr.GetElement(0) }) else {
+        return (None, None);
+    };
+
+    // Compute caret char offset from start of DocumentRange to selection Start.
+    let caret_offset = unsafe { tp.DocumentRange().ok() }.and_then(|doc| {
+        let prefix = unsafe { doc.Clone().ok()? };
+        unsafe {
+            prefix
+                .MoveEndpointByRange(
+                    TextPatternRangeEndpoint_End,
+                    &sel,
+                    TextPatternRangeEndpoint_Start,
+                )
+                .ok()?;
+        }
+        let prefix_text = unsafe { prefix.GetText(-1).ok()? }.to_string();
+        Some(prefix_text.chars().count())
+    });
+
+    // Get caret screen rect; if degenerate range returns empty, step back 1 character.
+    let caret_bounds = range_first_rect(&sel)
+        .filter(|r| r.height > 0.0)
+        .map(|r| ScreenRect {
+            x: r.x + r.width,
+            y: r.y,
+            width: 1.5,
+            height: r.height,
+        })
+        .or_else(|| {
+            let probe = unsafe { sel.Clone().ok()? };
+            let moved = unsafe {
+                probe
+                    .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
+                    .ok()?
+            };
+            if moved == 0 {
+                return None;
+            }
+            range_first_rect(&probe).map(|r| ScreenRect {
+                x: r.x + r.width,
+                y: r.y,
+                width: 1.5,
+                height: r.height,
+            })
+        });
+
+    (caret_offset, caret_bounds)
+}
+
 pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
     // Allowlist check happens BEFORE creating UIA or reading any element text.
     let (app_name, title) = foreground_app_and_title()?;
@@ -100,13 +213,21 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
         text = Some(val.to_string());
         can_replace = true;
     }
-    if text.is_none()
-        && let Ok(tp) =
-            unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
-        && let Ok(range) = unsafe { tp.DocumentRange() }
-        && let Ok(val) = unsafe { range.GetText(-1) }
+
+    let mut caret_offset = None;
+    let mut caret_bounds = None;
+    if let Ok(tp) =
+        unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
     {
-        text = Some(val.to_string());
+        if text.is_none()
+            && let Ok(range) = unsafe { tp.DocumentRange() }
+            && let Ok(val) = unsafe { range.GetText(-1) }
+        {
+            text = Some(val.to_string());
+        }
+        let (co, cb) = read_text_pattern_caret(&tp);
+        caret_offset = co;
+        caret_bounds = cb;
     }
 
     let anchor = unsafe { focused.CurrentBoundingRectangle().ok() }.map(|r| ScreenRect {
@@ -116,9 +237,6 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
         height: (r.bottom - r.top) as f32,
     });
 
-    // UIA TextPattern per-character caret bounds when supported by the host editor.
-    let caret_bounds = None;
-
     Some(FocusedDraft {
         app_name,
         agent_id,
@@ -126,9 +244,80 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
         text: text?,
         anchor,
         caret_bounds,
-        caret_offset: None,
+        caret_offset,
         can_replace_in_place: can_replace,
     })
+}
+
+/// Query UIA `TextPattern` bounding rectangle for `char_start..char_end` in the focused input.
+pub fn read_range_bounds(
+    policy: &PrivacyPolicy,
+    target: &ObservedTarget,
+    char_start: usize,
+    char_end: usize,
+) -> Option<ScreenRect> {
+    let (app_name, title) = foreground_app_and_title()?;
+    let agent_id = policy.match_allowed_agent(&app_name, &title)?;
+    if agent_id != target.agent_id || app_name != target.app_name {
+        return None;
+    }
+
+    let uia = create_uia()?;
+    let focused = unsafe { uia.GetFocusedElement().ok()? };
+    if unsafe {
+        focused
+            .CurrentIsPassword()
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+    } {
+        return None;
+    }
+    let tp =
+        unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()? };
+    let doc = unsafe { tp.DocumentRange().ok()? };
+    let range = unsafe { doc.Clone().ok()? };
+    let start_i32 = i32::try_from(char_start).ok()?;
+    let len_i32 = i32::try_from(char_end.saturating_sub(char_start)).ok()?;
+    unsafe {
+        range
+            .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, start_i32)
+            .ok()?;
+        range
+            .MoveEndpointByRange(
+                TextPatternRangeEndpoint_End,
+                &range,
+                TextPatternRangeEndpoint_Start,
+            )
+            .ok()?;
+        range
+            .MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, len_i32)
+            .ok()?;
+    }
+    range_first_rect(&range).filter(|r| r.is_valid())
+}
+
+fn send_ctrl_chord(vk: VIRTUAL_KEY) {
+    let key_input = |key: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [
+        key_input(VK_CONTROL, false),
+        key_input(vk, false),
+        key_input(vk, true),
+        key_input(VK_CONTROL, true),
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
 }
 
 pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
@@ -150,7 +339,18 @@ pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {
             return Ok(());
         }
     }
-    write_clipboard_text(new_text)
+
+    // Scoped fallback: save clipboard, select-all + paste into the verified active window, restore.
+    let saved = read_clipboard_text();
+    write_clipboard_text(new_text)?;
+    send_ctrl_chord(VIRTUAL_KEY(0x41)); // Ctrl+A
+    std::thread::sleep(Duration::from_millis(20));
+    send_ctrl_chord(VIRTUAL_KEY(0x56)); // Ctrl+V
+    std::thread::sleep(Duration::from_millis(80));
+    if let Some(prev) = saved {
+        let _ = write_clipboard_text(&prev);
+    }
+    Ok(())
 }
 
 pub fn read_clipboard_text() -> Option<String> {

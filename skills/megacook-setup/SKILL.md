@@ -34,20 +34,22 @@ Default repository: `https://github.com/yogeshsuryag/megacook` (override with `M
   .\install.ps1 -Local C:\path\to\megacook
   ```
 
-### Option C — From a Source Zip (`megacook-v2.zip`)
-- **macOS / Linux (after unzipping `megacook-v2.zip`):**
+### Option C — From a Source Zip (`megacook-v3.zip`)
+- **macOS / Linux (after unzipping `megacook-v3.zip`):**
   ```bash
-  unzip megacook-v2.zip
-  cd megacook && ./install.sh --local .
+  unzip megacook-v3.zip
+  cd megacook && bash install.sh --local .
+  # Add --with-shims to also install opt-in PTY shims for CLI agents
   ```
   Or directly from the zip if you already have `install.sh`:
   ```bash
-  ./install.sh --zip /path/to/megacook-v2.zip
+  bash install.sh --zip /path/to/megacook-v3.zip
   ```
-- **Windows (PowerShell, after extracting `megacook-v2.zip`):**
+- **Windows (PowerShell, after extracting `megacook-v3.zip`):**
   ```powershell
-  Expand-Archive megacook-v2.zip -DestinationPath .
+  Expand-Archive megacook-v3.zip -DestinationPath .
   cd megacook; .\install.ps1 -Local .
+  # Add -WithShims to also install opt-in PTY shims for CLI agents
   ```
 
 > **Build prerequisites (source builds only):** Rust toolchain >= 1.99 (`rustup update stable`). On Linux, ensure Wayland/X11 & D-Bus dev libs are installed (`libdbus-1-dev`, `libxkbcommon-dev`, `libwayland-dev`).
@@ -68,6 +70,27 @@ megacook install --agent all
 
 To install for a single agent: `megacook install --agent <cursor|codex|opencode|grok-build|antigravity|t3code>`.
 To remove cleanly without touching other hooks: `megacook uninstall --agent all`.
+
+---
+
+## 2b. CLI & GUI Agent Support
+
+- **GUI apps** (Cursor IDE, Codex desktop app, Grok Build desktop app, OpenCode desktop, Antigravity IDE, T3 Code desktop/web) are observed automatically via OS accessibility (AT-SPI2 on Linux, UIA on Windows, AXUIElement on macOS) with inline ghost text and caret/range bounds.
+- **CLI / TUI agents** (`codex`, `cursor-agent`, `grok`, `agy`, `opencode`) run through megacook's transparent PTY wrapper (no system-wide keylogger, never writes keystrokes to disk):
+  ```bash
+  megacook run codex
+  megacook run cursor-agent
+  megacook run grok
+  megacook run agy
+  megacook run opencode
+  ```
+  Press `Tab` while a suggestion is active to replace in-place inside that PTY; otherwise `Tab` passes through untouched.
+- **Optional shell shims** (opt-in):
+  ```bash
+  megacook shim install   # writes wrappers to ~/.local/share/megacook/shims (or %LOCALAPPDATA%\megacook\shims)
+  megacook shim status
+  megacook shim uninstall
+  ```
 
 ---
 

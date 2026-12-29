@@ -8,7 +8,8 @@ param(
   [string]$Local = "",
   [string]$Zip = "",
   [string]$Prefix = "$env:LOCALAPPDATA\megacook\bin",
-  [switch]$NoHooks
+  [switch]$NoHooks,
+  [switch]$WithShims
 )
 
 $ErrorActionPreference = "Stop"
@@ -106,6 +107,11 @@ $bin = Join-Path $Prefix "megacook.exe"
 if (-not $NoHooks) {
   Write-Host "Configuring coding-agent hooks and prompt skill..."
   & $bin install --agent all
+}
+
+if ($WithShims) {
+  Write-Host "Installing opt-in CLI PTY wrapper shims..."
+  & $bin shim install
 }
 
 Write-Host ""

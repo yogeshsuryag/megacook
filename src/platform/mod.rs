@@ -108,13 +108,9 @@ pub fn select_overlay_mode_for_env(
     }
     if let Some(draft) = focused {
         let app_l = draft.app_name.to_lowercase();
-        let is_terminal_app = TERMINAL_APPS.iter().any(|t| app_l.contains(t));
-        let is_terminal_agent = KNOWN_AGENTS
-            .iter()
-            .find(|a| a.id == draft.agent_id)
-            .is_some_and(|a| a.is_terminal_agent);
+        let is_terminal_app = app_l == "pty-wrapper"
+            || TERMINAL_APPS.iter().any(|t| app_l.contains(t));
         if !is_terminal_app
-            && !is_terminal_agent
             && is_caret_at_line_end(&draft.text, draft.caret_offset)
             && let Some(ref rect) = draft.caret_bounds
             && is_usable_screen_rect(rect, is_wayland)
@@ -386,7 +382,15 @@ pub fn read_range_bounds(
     {
         linux::read_range_bounds(policy, target, char_start, char_end)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_range_bounds(policy, target, char_start, char_end)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::read_range_bounds(policy, target, char_start, char_end)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = (target, char_start, char_end);
         None
@@ -565,16 +569,26 @@ mod tests {
             OverlayDisplayMode::InlineGhost(_)
         ));
 
-        // Grok Build is a CLI terminal agent and always uses the fallback strip.
-        let grok_cli = FocusedDraft {
-            app_name: "Grok Build".into(),
+        // PTY-wrapped CLI sessions (e.g. megacook run grok) always use the fallback strip,
+        // while GUI desktop apps (e.g. Grok Build desktop app with caret bounds) can use inline ghost.
+        let grok_pty = FocusedDraft {
+            app_name: "pty-wrapper".into(),
             agent_id: "grok-build".into(),
             ..cursor_with_bounds.clone()
         };
         assert_eq!(
-            select_overlay_mode_for_env(Some(&grok_cli), GhostModePreference::Auto, false),
+            select_overlay_mode_for_env(Some(&grok_pty), GhostModePreference::Auto, false),
             OverlayDisplayMode::FallbackStrip
         );
+        let grok_gui = FocusedDraft {
+            app_name: "Grok Build".into(),
+            agent_id: "grok-build".into(),
+            ..cursor_with_bounds.clone()
+        };
+        assert!(matches!(
+            select_overlay_mode_for_env(Some(&grok_gui), GhostModePreference::Auto, false),
+            OverlayDisplayMode::InlineGhost(_)
+        ));
 
         // Unusable (0, 0) Wayland AT-SPI coordinates fall back to the strip.
         let wayland_zero = FocusedDraft {
