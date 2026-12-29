@@ -35,14 +35,19 @@ Default repository: `https://github.com/yogeshsuryag/megacook` (override with `M
   ```
 
 ### Option C — From a Source Zip (`megacook-v2.zip`)
-- **macOS / Linux:**
+- **macOS / Linux (after unzipping `megacook-v2.zip`):**
+  ```bash
+  unzip megacook-v2.zip
+  cd megacook && ./install.sh --local .
+  ```
+  Or directly from the zip if you already have `install.sh`:
   ```bash
   ./install.sh --zip /path/to/megacook-v2.zip
-  # Or extract manually and run: cargo install --path ./megacook
   ```
-- **Windows (PowerShell):**
+- **Windows (PowerShell, after extracting `megacook-v2.zip`):**
   ```powershell
-  .\install.ps1 -Zip C:\path\to\megacook-v2.zip
+  Expand-Archive megacook-v2.zip -DestinationPath .
+  cd megacook; .\install.ps1 -Local .
   ```
 
 > **Build prerequisites (source builds only):** Rust toolchain >= 1.99 (`rustup update stable`). On Linux, ensure Wayland/X11 & D-Bus dev libs are installed (`libdbus-1-dev`, `libxkbcommon-dev`, `libwayland-dev`).
@@ -69,8 +74,8 @@ To remove cleanly without touching other hooks: `megacook uninstall --agent all`
 ## 3. Platform Permissions & Compositor Rules
 
 ### Linux (Hyprland / Wayland & X11)
-1. **Accessibility (AT-SPI2):** Ensure `at-spi2-core` is running so megacook can read focused prompt drafts and character coordinates in editors. For Electron-based editors (Cursor, Grok Build, t3code), launch with `--force-renderer-accessibility` if inline ghost text falls back to the strip.
-2. **Wayland Layer Shell & Hyprland Rules:** Rune uses `zwlr_layer_shell_v1` for click-through overlays when supported. Add optional blur/opacity rules to `~/.config/hypr/hyprland.conf`:
+1. **Accessibility (AT-SPI2):** Ensure `at-spi2-core` is running so megacook can read focused prompt drafts and character coordinates in editors. For Electron-based desktop editors (Cursor, t3code, Antigravity), launch with `--force-renderer-accessibility` if inline ghost text falls back to the strip. CLI agents (Codex, opencode, Grok Build) automatically use the compact fallback strip above the terminal prompt.
+2. **Wayland Layer Shell, Shortcuts & Hyprland Rules:** megacook uses Rune's native `OverlaySpec` (`zwlr_layer_shell_v1` on Wayland) for click-through overlays. On Wayland, modifier shortcuts (`Ctrl+Alt+Enter` to accept, `Ctrl+Alt+K` for actions, `Ctrl+Alt+A` to add to vocab, `Ctrl+Alt+Backspace` to dismiss) are registered once through the portal without grabbing bare `Tab` or `Esc`. Add optional blur/opacity rules to `~/.config/hypr/hyprland.conf`:
    ```ini
    # Optional: frosted blur behind megacook overlays and launcher
    layerrule = blur, megacook

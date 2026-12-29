@@ -134,6 +134,17 @@ pub const FONT_SEARCH_INPUT: TextStyle = inter(17.0, 400.0, 20.4);
 pub const FONT_DETAIL_TITLE: TextStyle = inter(19.0, 600.0, 23.75);
 pub const FONT_HEADER_TITLE: TextStyle = inter(14.5, 600.0, 18.85);
 pub const FONT_INLINE_GHOST: TextStyle = inter(14.5, 400.0, 23.2);
+
+/// Dynamically size inline ghost text from the host editor's caret height in logical points.
+pub fn font_inline_ghost_for_caret(caret_height: f32) -> TextStyle {
+    let h = if caret_height.is_finite() && caret_height > 0.0 {
+        caret_height
+    } else {
+        GHOST_CARET_H
+    };
+    let size = (h * 0.78).clamp(11.0, 28.0);
+    inter(size, 400.0, h.max(16.0))
+}
 pub const FONT_ROW_LABEL: TextStyle = inter(13.5, 500.0, 17.55);
 pub const FONT_BODY: TextStyle = inter(13.5, 400.0, 21.87);
 pub const FONT_SETTING_LABEL: TextStyle = inter(13.0, 500.0, 16.9);
@@ -227,17 +238,21 @@ pub const TOGGLE_KNOB: f32 = 18.0;
 pub const STRIP_H: f32 = 36.0;
 pub const STRIP_W: f32 = 720.0;
 pub const STRIP_GAP: f32 = 9.0;
+pub const STRIP_WIN_PAD: f32 = SPACE_12;
 pub const STRIP_DIVIDER_H: f32 = 16.0;
 pub const MENU_W: f32 = 248.0;
 pub const MENU_ROW_H: f32 = 34.0;
 pub const MENU_GAP: f32 = 8.0;
 pub const MENU_ICON_W: f32 = 16.0;
+pub const MENU_PAD: f32 = SPACE_6;
+pub const OVERLAY_EDGE_MARGIN: f32 = SPACE_16;
 
 /// Inline ghost overlay (01-ghost-inline.png)
-pub const GHOST_OVERLAY_W: f32 = 460.0;
+pub const GHOST_OVERLAY_W: f32 = 420.0;
 pub const GHOST_OVERLAY_H: f32 = 44.0;
 pub const GHOST_CARET_W: f32 = 1.5;
 pub const GHOST_CARET_H: f32 = 18.0;
+pub const GHOST_MIN_LINE_H: f32 = 20.0;
 
 /// Keycaps
 pub const KEYCAP_MIN_W: f32 = 21.0;

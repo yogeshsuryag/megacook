@@ -9,7 +9,7 @@ ZIP_FILE=""
 INSTALL_HOOKS=1
 
 usage() {
-  cat <<EOF
+  cat <<'EOF'
 Install megacook (macOS & Linux)
 
 Usage:
@@ -21,7 +21,7 @@ Options:
   --local <dir>      Build and install from a local megacook checkout
   --zip <file>       Extract and build from a megacook source zip
   --prefix <dir>     Install directory for the binary (default: ~/.local/bin)
-  --no-hooks         Skip running `megacook install --agent all`
+  --no-hooks         Skip running 'megacook install --agent all'
   -h, --help         Show this help
 EOF
 }
@@ -122,6 +122,7 @@ else
   fi
 fi
 
+ORIG_PATH="$PATH"
 export PATH="$PREFIX:$PATH"
 
 if [[ "$INSTALL_HOOKS" -eq 1 ]]; then
@@ -132,8 +133,8 @@ fi
 echo ""
 "$PREFIX/megacook" doctor || true
 
-if [[ ":$PATH:" != *":$PREFIX:"* ]]; then
+if [[ ":$ORIG_PATH:" != *":$PREFIX:"* ]]; then
   echo ""
   echo "Add $PREFIX to your shell PATH:"
-  echo "  export PATH="$PREFIX:\$PATH""
+  echo "  export PATH=\"$PREFIX:\$PATH\""
 fi

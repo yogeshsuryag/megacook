@@ -4,7 +4,7 @@
 //! - Live draft reading & in-place replacement: AT-SPI2 over D-Bus (`zbus`), refusing password fields.
 //! - Clipboard/paste fallback: `wl-copy`/`wl-paste`/`wtype` on Wayland, `xclip`/`xdotool` on X11.
 
-use super::{FocusedDraft, PrivacyPolicy, ScreenRect};
+use super::{FocusedDraft, ObservedTarget, PrivacyPolicy, ScreenRect};
 use serde_json::Value;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -213,21 +213,25 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
             height: h as f32,
         });
 
-    let caret_bounds = text_proxy
-        .get_property::<i32>("CaretOffset")
-        .ok()
+    let raw_caret = text_proxy.get_property::<i32>("CaretOffset").ok();
+    let caret_offset = raw_caret.and_then(|o| usize::try_from(o).ok());
+
+    let caret_bounds = raw_caret
         .and_then(|offset| {
             let probe_offset = offset.saturating_sub(1).max(0);
+            let after_char = offset > 0;
             text_proxy
                 .call::<_, _, (i32, i32, i32, i32)>("GetCharacterExtents", &(probe_offset, 0u32))
                 .ok()
+                .map(|ext| (ext, after_char))
         })
-        .and_then(|(x, y, w, h)| {
+        .and_then(|((x, y, w, h), after_char)| {
             if w > 0 && h > 0 {
+                let caret_x = if after_char { x + w } else { x };
                 Some(ScreenRect {
-                    x: (x + w) as f32,
+                    x: caret_x as f32,
                     y: y as f32,
-                    width: w as f32,
+                    width: 1.5,
                     height: h as f32,
                 })
             } else {
@@ -244,8 +248,43 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
         text,
         anchor,
         caret_bounds,
+        caret_offset,
         can_replace_in_place: can_replace,
     })
+}
+
+/// Query AT-SPI2 `org.a11y.atspi.Text::GetRangeExtents` for the screen-space bounds of
+/// `char_start..char_end` in the currently focused allowlisted input.
+pub fn read_range_bounds(
+    policy: &PrivacyPolicy,
+    target: &ObservedTarget,
+    char_start: usize,
+    char_end: usize,
+) -> Option<ScreenRect> {
+    let win = detect_active_window()?;
+    let agent_id = policy.match_allowed_agent(&win.app_name, &win.window_title)?;
+    if agent_id != target.agent_id || win.app_name != target.app_name {
+        return None;
+    }
+
+    let conn = connect_atspi()?;
+    let (bus_name, path) = find_focused_accessible(&conn)?;
+    let text_proxy = Proxy::new(&conn, bus_name.as_str(), path.as_str(), ATSPI_TEXT).ok()?;
+    let start_i32 = i32::try_from(char_start).ok()?;
+    let end_i32 = i32::try_from(char_end).ok()?;
+    let (x, y, w, h): (i32, i32, i32, i32) = text_proxy
+        .call("GetRangeExtents", &(start_i32, end_i32, 0u32))
+        .ok()?;
+    if w > 0 && h > 0 {
+        Some(ScreenRect {
+            x: x as f32,
+            y: y as f32,
+            width: w as f32,
+            height: h as f32,
+        })
+    } else {
+        None
+    }
 }
 
 pub fn apply_text_in_place(new_text: &str) -> Result<(), String> {

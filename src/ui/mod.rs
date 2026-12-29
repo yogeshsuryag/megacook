@@ -11,6 +11,7 @@
 
 pub mod components;
 pub mod overlay;
+pub mod overlay_geometry;
 pub mod settings_window;
 pub mod tokens;
 pub mod vocab_window;
@@ -25,13 +26,17 @@ use crate::context::ipc::ControlCommand;
 use crate::context::{ChatContext, ChatTurn, LiveContextStore, ipc, resolve_active_context};
 use crate::platform::{
     FocusedDraft, ObservedTarget, OsPlatformBackend, OverlayDisplayMode, PlatformBackend,
-    PrivacyPolicy, ScreenRect, select_overlay_mode,
+    PrivacyPolicy, ScreenRect, is_usable_screen_rect, select_overlay_mode_for_env,
 };
 use crate::vocab::{Category, Term, VocabStore, slugify};
+use overlay_geometry::{
+    DisplayMetrics, InlineOverlayLayout, accessibility_rect_to_logical,
+    compute_fallback_strip_rect, compute_inline_ghost_layout, estimated_action_menu_height,
+};
 use rune::{
-    Align, App, AppHandle, AppSpec, Cx, DisplayTarget, El, KeyPolicy, OverlayInput,
-    OverlayLevel, OverlayOptions, OverlayPlacement, ScreenEdge, SharedWindowSpec, Shortcut,
-    ShortcutId, TextEdit, Tx, WindowHandle, WindowOptions, WindowSpec,
+    Align, App, AppHandle, AppSpec, Cx, DisplayTarget, El, KeyPolicy, OverlayHandle, OverlayInput,
+    OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Shortcut, ShortcutId,
+    TextEdit, Tx, WindowOptions, WindowSpec,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,7 +115,24 @@ impl ActiveShortcutPlan {
         }
     }
 
-    pub fn for_state(overlay_visible: bool, settings: &AppSettings, tab_supported: bool) -> Self {
+    pub fn for_state(
+        overlay_visible: bool,
+        settings: &AppSettings,
+        tab_supported: bool,
+        is_wayland: bool,
+    ) -> Self {
+        if is_wayland {
+            // On Wayland, keep modifier shortcuts registered once via the portal rather than
+            // repeatedly registering/unregistering on every overlay show/hide; never grab bare
+            // Tab or Escape globally.
+            return Self {
+                accept: Some(AcceptShortcut::fallback_accelerator().to_string()),
+                action_menu: Some(settings.shortcuts.action_menu.clone()),
+                add_to_vocab: Some(settings.shortcuts.add_to_vocab.clone()),
+                dismiss: Some(settings.shortcuts.dismiss.clone()),
+                escape_dismiss: None,
+            };
+        }
         if !overlay_visible {
             return Self::empty();
         }
@@ -160,6 +182,9 @@ pub struct AppState {
     pub observed_target: Option<ObservedTarget>,
     pub last_focused: Option<FocusedDraft>,
     pub last_anchor: Option<ScreenRect>,
+    pub last_phrase_bounds: Option<ScreenRect>,
+    pub last_phrase_bounds_key: Option<(String, usize, usize)>,
+    pub cached_inline_layout: Option<InlineOverlayLayout>,
     pub draft: String,
     pub analysis: Analysis,
     pub ai_enabled: bool,
@@ -179,9 +204,13 @@ pub struct AppState {
     pub platform: Arc<dyn PlatformBackend>,
     pub waker: Option<rune::Waker>,
     pub app_handle: Option<AppHandle<AppState>>,
-    pub overlay_handle: Option<WindowHandle>,
+    pub overlay_handle: Option<OverlayHandle<overlay::LiveOverlayState>>,
     pub overlay_visible: bool,
+    pub is_wayland: bool,
+    pub wayland_shortcuts_registered: bool,
     pub tab_global_supported: bool,
+    pub bound_accept_accelerator: Option<String>,
+    pub bound_escape_dismiss: bool,
     pub active_shortcut_plan: ActiveShortcutPlan,
     pub registered_shortcuts: Vec<ShortcutId>,
     pub headless_scene: Option<String>,
@@ -264,6 +293,9 @@ impl AppState {
             observed_target: None,
             last_focused: None,
             last_anchor: None,
+            last_phrase_bounds: None,
+            last_phrase_bounds_key: None,
+            cached_inline_layout: None,
             draft: String::new(),
             analysis: Analysis::default(),
             ai_enabled,
@@ -285,7 +317,11 @@ impl AppState {
             app_handle: None,
             overlay_handle: None,
             overlay_visible: false,
-            tab_global_supported: true,
+            is_wayland: std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            wayland_shortcuts_registered: false,
+            tab_global_supported: std::env::var_os("WAYLAND_DISPLAY").is_none(),
+            bound_accept_accelerator: None,
+            bound_escape_dismiss: false,
             active_shortcut_plan: ActiveShortcutPlan::empty(),
             registered_shortcuts: Vec::new(),
             headless_scene: None,
@@ -301,38 +337,75 @@ impl AppState {
     pub fn load_demo_ghost_inline_scene(&mut self) {
         self.mode = SurfaceMode::FloatingOverlay;
         self.headless_scene = Some("ghost-inline".to_string());
+        self.is_wayland = false;
+        self.tab_global_supported = true;
+        self.bound_accept_accelerator = None;
         self.active_agent = Some("Cursor".to_string());
         self.draft = "Before refactoring checkout.ts,
 audit it for hidden assumptions".to_string();
+        // Simulated host prompt box sits centered in LAUNCHER_W x LAUNCHER_H (820 x 520):
+        // prompt_x = (820 - 720) / 2 = 50, prompt_y = (520 - 140) / 2 = 190
+        // Inside the prompt box: px=20, py=16, line1 height=23.2, gap=6 -> line2_y = 190 + 16 + 23.2 + 6 = 235.2
+        // "audit it for " is ~80pt wide at 14.5pt Inter; "hidden assumptions" is ~138pt wide.
+        let prompt_x = (tokens::LAUNCHER_W - tokens::STRIP_W) * 0.5;
+        let prompt_y = (tokens::LAUNCHER_H - 140.0) * 0.5;
+        let line2_y = prompt_y + tokens::SPACE_16 + 23.2 + tokens::SPACE_6;
+        let phrase_x = prompt_x + tokens::SPACE_20 + 76.0;
+        let phrase_w = 137.0;
+        let caret_rect = ScreenRect {
+            x: phrase_x + phrase_w,
+            y: line2_y,
+            width: tokens::GHOST_CARET_W,
+            height: tokens::GHOST_CARET_H,
+        };
+        let phrase_rect = ScreenRect {
+            x: phrase_x,
+            y: line2_y,
+            width: phrase_w,
+            height: tokens::GHOST_CARET_H,
+        };
         let focused = FocusedDraft {
             app_name: "Cursor".to_string(),
             agent_id: "cursor".to_string(),
             window_title: "hacx-billing — Cursor".to_string(),
             text: self.draft.clone(),
             anchor: Some(ScreenRect {
-                x: 420.0,
-                y: 520.0,
-                width: 440.0,
-                height: 96.0,
+                x: prompt_x,
+                y: prompt_y,
+                width: tokens::STRIP_W,
+                height: 112.0,
             }),
-            caret_bounds: Some(ScreenRect {
-                x: 680.0,
-                y: 564.0,
-                width: 2.0,
-                height: 20.0,
-            }),
+            caret_bounds: Some(caret_rect.clone()),
+            caret_offset: Some(self.draft.chars().count()),
             can_replace_in_place: true,
         };
         self.observed_target = Some(ObservedTarget::from_focused(&focused));
         self.last_anchor = focused.anchor.clone();
         self.last_focused = Some(focused);
+        self.last_phrase_bounds = Some(phrase_rect.clone());
         self.action_menu_open = false;
         self.reanalyze();
+        let rows = if self.active_suggestion().is_some_and(|s| s.is_new_term) {
+            3
+        } else {
+            2
+        };
+        self.cached_inline_layout = Some(compute_inline_ghost_layout(
+            &caret_rect,
+            Some(&phrase_rect),
+            self.action_menu_open,
+            rows,
+            tokens::LAUNCHER_W,
+            tokens::LAUNCHER_H,
+        ));
     }
 
     pub fn load_demo_fallback_strip_scene(&mut self) {
         self.mode = SurfaceMode::FloatingOverlay;
         self.headless_scene = Some("fallback-strip".to_string());
+        self.is_wayland = false;
+        self.tab_global_supported = true;
+        self.bound_accept_accelerator = None;
         self.active_agent = Some("ghostty".to_string());
         self.active_context = Some(ChatContext {
             agent: "codex".to_string(),
@@ -352,12 +425,21 @@ audit it for hidden assumptions".to_string();
             agent_id: "codex".to_string(),
             window_title: "codex — ~/Projects/renderer".to_string(),
             text: self.draft.clone(),
-            anchor: None,
+            anchor: Some(ScreenRect {
+                x: (tokens::LAUNCHER_W - tokens::STRIP_W) * 0.5,
+                y: tokens::LAUNCHER_H - 132.0,
+                width: tokens::STRIP_W,
+                height: 84.0,
+            }),
             caret_bounds: None,
+            caret_offset: None,
             can_replace_in_place: false,
         };
         self.observed_target = Some(ObservedTarget::from_focused(&focused));
+        self.last_anchor = focused.anchor.clone();
         self.last_focused = Some(focused);
+        self.last_phrase_bounds = None;
+        self.cached_inline_layout = None;
         self.action_menu_open = true;
         self.action_menu_selected = 0;
         self.reanalyze();
@@ -559,16 +641,26 @@ audit it for hidden assumptions".to_string();
     pub fn toggle_action_menu(&mut self) {
         self.action_menu_open = !self.action_menu_open;
         self.action_menu_selected = 0;
+        if self.overlay_visible {
+            self.position_and_sync_overlay();
+        }
     }
 
     pub fn effective_overlay_mode(&self) -> OverlayDisplayMode {
-        select_overlay_mode(
+        select_overlay_mode_for_env(
             self.last_focused.as_ref(),
             self.settings_store.settings.ghost_mode,
+            self.is_wayland,
         )
     }
 
-    pub fn effective_accept_accelerator(&self) -> &'static str {
+    pub fn effective_accept_accelerator(&self) -> &str {
+        if let Some(ref bound) = self.bound_accept_accelerator {
+            return bound.as_str();
+        }
+        if self.is_wayland {
+            return AcceptShortcut::fallback_accelerator();
+        }
         match self.settings_store.settings.shortcuts.accept {
             AcceptShortcut::Tab if self.tab_global_supported => "tab",
             _ => AcceptShortcut::fallback_accelerator(),
@@ -576,9 +668,21 @@ audit it for hidden assumptions".to_string();
     }
 
     pub fn effective_accept_keycap(&self) -> &'static str {
-        match self.settings_store.settings.shortcuts.accept {
-            AcceptShortcut::Tab if self.tab_global_supported => "Tab",
-            _ => AcceptShortcut::CtrlAltEnter.label(),
+        if self.effective_accept_accelerator().eq_ignore_ascii_case("tab") {
+            "Tab"
+        } else {
+            AcceptShortcut::CtrlAltEnter.label()
+        }
+    }
+
+    pub fn effective_dismiss_accelerator(&self) -> &str {
+        if !self.is_wayland
+            && self.settings_store.settings.shortcuts.escape_dismisses
+            && (self.bound_escape_dismiss || self.app_handle.is_none())
+        {
+            "escape"
+        } else {
+            self.settings_store.settings.shortcuts.dismiss.as_str()
         }
     }
 
@@ -993,76 +1097,201 @@ audit it for hidden assumptions".to_string();
             && !self.visible_suggestions().is_empty();
 
         if should_show {
-            self.position_overlay();
+            self.refresh_phrase_bounds();
             if !self.overlay_visible {
-                if let Some(ref oh) = self.overlay_handle {
-                    oh.set_visible(true);
-                } else if self.mode == SurfaceMode::FloatingOverlay
-                    && let Some(ref ah) = self.app_handle
-                {
-                    ah.show();
-                }
                 self.overlay_visible = true;
                 self.register_overlay_shortcuts();
+            }
+            self.position_and_sync_overlay();
+            if let Some(ref oh) = self.overlay_handle {
+                oh.show();
             }
         } else if self.overlay_visible {
             if let Some(ref oh) = self.overlay_handle {
                 oh.hide();
-            } else if self.mode == SurfaceMode::FloatingOverlay
-                && let Some(ref ah) = self.app_handle
-            {
-                ah.hide();
             }
             self.overlay_visible = false;
             self.action_menu_open = false;
-            self.unregister_overlay_shortcuts();
+            self.cached_inline_layout = None;
+            if !self.is_wayland {
+                self.unregister_overlay_shortcuts();
+            }
         }
     }
 
-    fn position_overlay(&self) {
-        let pos = match self.effective_overlay_mode() {
-            OverlayDisplayMode::InlineGhost(rect) => {
-                Some((rect.x.max(0.0) as i32, (rect.y - 6.0).max(0.0) as i32))
-            }
-            OverlayDisplayMode::FallbackStrip => self.last_anchor.as_ref().and_then(|r| {
-                if r.is_valid() {
-                    let x = r.x.max(16.0) as i32;
-                    let y = (r.y - tokens::STRIP_H - tokens::STRIP_GAP).max(16.0) as i32;
-                    Some((x, y))
+    fn refresh_phrase_bounds(&mut self) {
+        if !matches!(self.effective_overlay_mode(), OverlayDisplayMode::InlineGhost(_)) {
+            self.last_phrase_bounds = None;
+            self.last_phrase_bounds_key = None;
+            return;
+        }
+        let Some(sug) = self.active_suggestion() else {
+            self.last_phrase_bounds = None;
+            self.last_phrase_bounds_key = None;
+            return;
+        };
+        let key = (self.draft.clone(), sug.start, sug.end);
+        if self.last_phrase_bounds_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.last_phrase_bounds_key = Some(key);
+        let Some(ref target) = self.observed_target else {
+            self.last_phrase_bounds = None;
+            return;
+        };
+        let char_start = self
+            .draft
+            .get(..sug.start)
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        let char_end = self
+            .draft
+            .get(..sug.end)
+            .map(|s| s.chars().count())
+            .unwrap_or(char_start);
+        self.last_phrase_bounds = self
+            .platform
+            .read_range_bounds(&self.privacy, target, char_start, char_end)
+            .filter(|r| is_usable_screen_rect(r, self.is_wayland));
+    }
+
+    fn position_and_sync_overlay(&mut self) {
+        let displays: Vec<DisplayMetrics> = rune::displays()
+            .iter()
+            .map(DisplayMetrics::from_rune_display)
+            .collect();
+        let coords_are_physical = !cfg!(target_os = "macos");
+        let menu_rows = if self.active_suggestion().is_some_and(|s| s.is_new_term) {
+            3
+        } else {
+            2
+        };
+
+        let (target_display, placement, size, input_mode) = match self.effective_overlay_mode() {
+            OverlayDisplayMode::InlineGhost(caret_raw) => {
+                let caret_conv =
+                    accessibility_rect_to_logical(&caret_raw, &displays, coords_are_physical);
+                let phrase_logical = self.last_phrase_bounds.as_ref().map(|p| {
+                    accessibility_rect_to_logical(p, &displays, coords_are_physical).rect
+                });
+                let layout = compute_inline_ghost_layout(
+                    &caret_conv.rect,
+                    phrase_logical.as_ref(),
+                    self.action_menu_open,
+                    menu_rows,
+                    caret_conv.display_w,
+                    caret_conv.display_h,
+                );
+                let wr = layout.window_rect.clone();
+                self.cached_inline_layout = Some(layout);
+                let display_target = caret_conv
+                    .display_id
+                    .map(DisplayTarget::Id)
+                    .unwrap_or(DisplayTarget::Primary);
+                let input = if self.action_menu_open {
+                    OverlayInput::Regions
                 } else {
-                    None
+                    OverlayInput::None
+                };
+                (
+                    display_target,
+                    OverlayPlacement::Rect {
+                        x: wr.x,
+                        y: wr.y,
+                        width: wr.width,
+                        height: wr.height,
+                    },
+                    (wr.width, wr.height),
+                    input,
+                )
+            }
+            OverlayDisplayMode::FallbackStrip => {
+                self.cached_inline_layout = None;
+                let usable_anchor = self
+                    .last_anchor
+                    .as_ref()
+                    .filter(|r| is_usable_screen_rect(r, self.is_wayland));
+                if let Some(anchor_raw) = usable_anchor {
+                    let anchor_conv =
+                        accessibility_rect_to_logical(anchor_raw, &displays, coords_are_physical);
+                    let wr = compute_fallback_strip_rect(
+                        &anchor_conv.rect,
+                        self.action_menu_open,
+                        menu_rows,
+                        anchor_conv.display_w,
+                        anchor_conv.display_h,
+                    );
+                    let display_target = anchor_conv
+                        .display_id
+                        .map(DisplayTarget::Id)
+                        .unwrap_or(DisplayTarget::Primary);
+                    (
+                        display_target,
+                        OverlayPlacement::Rect {
+                            x: wr.x,
+                            y: wr.y,
+                            width: wr.width,
+                            height: wr.height,
+                        },
+                        (wr.width, wr.height),
+                        OverlayInput::Regions,
+                    )
+                } else {
+                    let pad = tokens::STRIP_WIN_PAD;
+                    let content_h = if self.action_menu_open {
+                        tokens::STRIP_H + tokens::MENU_GAP + estimated_action_menu_height(menu_rows)
+                    } else {
+                        tokens::STRIP_H
+                    };
+                    let win_w = tokens::STRIP_W + pad * 2.0;
+                    let win_h = content_h + pad * 2.0;
+                    (
+                        DisplayTarget::Primary,
+                        OverlayPlacement::Edge {
+                            edge: ScreenEdge::Bottom,
+                            margin: 24.0,
+                            align: Align::Center,
+                            inset: 24.0,
+                        },
+                        (win_w, win_h),
+                        OverlayInput::Regions,
+                    )
                 }
-            }),
+            }
         };
-        let corner = OverlayPlacement::Edge {
-            edge: ScreenEdge::Bottom,
-            margin: 24.0,
-            align: Align::Center,
-            inset: 24.0,
-        };
+
         if let Some(ref oh) = self.overlay_handle {
-            if let Some(p) = pos {
-                oh.set_position(p);
-            } else {
-                oh.place(DisplayTarget::Primary, corner);
-            }
-        } else if self.mode == SurfaceMode::FloatingOverlay
-            && let Some(ref ah) = self.app_handle
-        {
-            if let Some(p) = pos {
-                ah.set_position(p);
-            } else {
-                ah.place(DisplayTarget::Primary, corner);
-            }
+            let snap = overlay::LiveOverlayState::from_app_state(
+                self,
+                self.cached_inline_layout.clone(),
+                self.app_handle.clone(),
+            );
+            oh.set_display(target_display);
+            oh.set_input(input_mode);
+            oh.resize(size);
+            oh.set_placement(Some(placement));
+            oh.update(move |ov, _tx| {
+                *ov = snap;
+            });
         }
     }
 
     fn register_overlay_shortcuts(&mut self) {
+        if self.is_wayland && self.wayland_shortcuts_registered {
+            self.active_shortcut_plan = ActiveShortcutPlan::for_state(
+                self.overlay_visible,
+                &self.settings_store.settings,
+                false,
+                true,
+            );
+            return;
+        }
         if !self.registered_shortcuts.is_empty() {
             self.active_shortcut_plan = ActiveShortcutPlan::for_state(
                 true,
                 &self.settings_store.settings,
                 self.tab_global_supported,
+                self.is_wayland,
             );
             return;
         }
@@ -1071,13 +1300,16 @@ audit it for hidden assumptions".to_string();
                 true,
                 &self.settings_store.settings,
                 self.tab_global_supported,
+                self.is_wayland,
             );
             return;
         };
 
-        // 1. Accept: try Tab when configured; fall back cleanly to Ctrl+Alt+Enter if global Tab fails.
+        // 1. Accept: on Wayland always bind Ctrl+Alt+Enter once; elsewhere try Tab if configured
+        // and fall back cleanly to Ctrl+Alt+Enter if global Tab fails.
         let mut accept_bound = false;
-        if self.settings_store.settings.shortcuts.accept == AcceptShortcut::Tab
+        if !self.is_wayland
+            && self.settings_store.settings.shortcuts.accept == AcceptShortcut::Tab
             && let Ok(tab_sc) = "tab".parse::<Shortcut>()
             && let Ok(id) = ah.register_shortcut(tab_sc, |s: &mut AppState, _tx: &mut Tx| {
                 if s.overlay_visible {
@@ -1087,13 +1319,15 @@ audit it for hidden assumptions".to_string();
         {
             self.registered_shortcuts.push(id);
             self.tab_global_supported = true;
+            self.bound_accept_accelerator = Some("tab".to_string());
             accept_bound = true;
         }
         if !accept_bound {
             if self.settings_store.settings.shortcuts.accept == AcceptShortcut::Tab {
                 self.tab_global_supported = false;
             }
-            if let Ok(fb_sc) = AcceptShortcut::fallback_accelerator().parse::<Shortcut>()
+            let fb = AcceptShortcut::fallback_accelerator();
+            if let Ok(fb_sc) = fb.parse::<Shortcut>()
                 && let Ok(id) = ah.register_shortcut(fb_sc, |s: &mut AppState, _tx: &mut Tx| {
                     if s.overlay_visible {
                         s.accept_top();
@@ -1101,6 +1335,7 @@ audit it for hidden assumptions".to_string();
                 })
             {
                 self.registered_shortcuts.push(id);
+                self.bound_accept_accelerator = Some(fb.to_string());
             }
         }
 
@@ -1152,8 +1387,10 @@ audit it for hidden assumptions".to_string();
             self.registered_shortcuts.push(id);
         }
 
-        // 5. Optional Esc dismiss while visible (best-effort; unregistered immediately on hide)
-        if self.settings_store.settings.shortcuts.escape_dismisses
+        // 5. Optional Esc dismiss while visible (non-Wayland only, opt-in, default false)
+        self.bound_escape_dismiss = false;
+        if !self.is_wayland
+            && self.settings_store.settings.shortcuts.escape_dismisses
             && let Ok(esc_sc) = "escape".parse::<Shortcut>()
             && let Ok(id) = ah.register_shortcut(esc_sc, |s: &mut AppState, _tx: &mut Tx| {
                 if s.overlay_visible {
@@ -1162,12 +1399,18 @@ audit it for hidden assumptions".to_string();
             })
         {
             self.registered_shortcuts.push(id);
+            self.bound_escape_dismiss = true;
+        }
+
+        if self.is_wayland {
+            self.wayland_shortcuts_registered = true;
         }
 
         self.active_shortcut_plan = ActiveShortcutPlan::for_state(
             true,
             &self.settings_store.settings,
             self.tab_global_supported,
+            self.is_wayland,
         );
     }
 
@@ -1179,6 +1422,8 @@ audit it for hidden assumptions".to_string();
         } else {
             self.registered_shortcuts.clear();
         }
+        self.bound_accept_accelerator = None;
+        self.bound_escape_dismiss = false;
         self.active_shortcut_plan = ActiveShortcutPlan::empty();
     }
 }
@@ -1190,8 +1435,8 @@ fn is_headless_invocation() -> bool {
 /// Root view dispatcher used by main window and headless `--snap` scenes.
 pub fn view_root(s: &AppState, cx: &mut Cx<AppState>) -> El {
     match s.headless_scene.as_deref() {
-        Some("ghost-inline") => overlay::view_ghost_inline_scene(s),
-        Some("fallback-strip") | Some("overlay") => overlay::view_fallback_strip_scene(s),
+        Some("ghost-inline") => overlay::view_ghost_inline_scene(s, cx),
+        Some("fallback-strip") | Some("overlay") => overlay::view_fallback_strip_scene(s, cx),
         Some("settings") => settings_window::view_settings_window(s),
         Some("vocab") => vocab_window::view_vocab_launcher(s),
         _ => match s.mode {
@@ -1210,6 +1455,9 @@ fn setup_background_observers(s: &mut AppState, waker: rune::Waker) {
         return;
     }
     s.waker = Some(waker.clone());
+    if s.is_wayland {
+        s.register_overlay_shortcuts();
+    }
     let live_ipc = s.live_ipc.clone();
     let pending_cmds = Arc::clone(&s.pending_commands);
     let waker_hook = waker.clone();
@@ -1279,63 +1527,32 @@ fn run_app_with_prefill(mode: SurfaceMode, prefill: Option<String>) {
         return;
     }
 
-    // Keep layer-shell overlay defaults available for Wayland compositors.
-    let _layer_shell_defaults = default_layer_shell_overlay_options();
-
-    if mode == SurfaceMode::FloatingOverlay {
-        let spec = AppSpec {
-            setup: Some(setup_background_observers),
-            poll: Some(poll_updates),
-            ..AppSpec::new(
-                "megacook",
-                (tokens::STRIP_W, 260.0),
-                || unreachable!(),
-                overlay::view_overlay,
-            )
-        };
-        let app = App::new(spec).keep_running();
-        let handle = app.handle();
-        let app = app.init(move || {
-            let mut st = AppState::new(SurfaceMode::FloatingOverlay);
-            st.app_handle = Some(handle.clone());
-            if let Some(ref pre) = prefill {
-                st.draft = pre.clone();
-                st.reanalyze();
-            }
-            st
-        });
-        rune::run_windows(move |_displays| {
-            vec![WindowSpec::from_app("megacook-overlay", app).options(overlay_window_options())]
-        });
-        return;
-    }
-
     let (win_w, win_h) = match mode {
         SurfaceMode::SettingsWindow => (tokens::SETTINGS_W, tokens::SETTINGS_H),
-        _ => (tokens::LAUNCHER_W, tokens::LAUNCHER_H),
+        SurfaceMode::FloatingOverlay => (tokens::STRIP_W, tokens::STRIP_H),
+        SurfaceMode::MainWindow => (tokens::LAUNCHER_W, tokens::LAUNCHER_H),
     };
 
     let main_spec = AppSpec {
         setup: Some(setup_background_observers),
         poll: Some(poll_updates),
-        ..AppSpec::new(
-            "megacook",
-            (win_w, win_h),
-            || unreachable!(),
-            view_root,
-        )
+        ..AppSpec::new("megacook", (win_w, win_h), || unreachable!(), view_root)
     };
     let app = App::new(main_spec).keep_running();
     let app_handle = app.handle();
-    let overlay_spec = SharedWindowSpec::new(
-        "megacook-overlay",
-        "megacook overlay",
-        (tokens::STRIP_W, 260.0),
-        overlay::view_overlay,
-    )
-    .options(overlay_window_options())
-    .keep_running();
-    let overlay_handle = app_handle.open_shared_window(overlay_spec);
+
+    // Real native Rune overlay surface (Wayland zwlr_layer_shell_v1, X11 override-redirect,
+    // macOS non-activating NSPanel, Windows WS_EX_NOACTIVATE | WS_EX_TRANSPARENT).
+    let ah_for_overlay = app_handle.clone();
+    let overlay_handle = app_handle.overlay(move || {
+        let initial_size = (
+            tokens::STRIP_W + tokens::STRIP_WIN_PAD * 2.0,
+            tokens::STRIP_H + tokens::STRIP_WIN_PAD * 2.0,
+        );
+        let spec = OverlaySpec::new("megacook-overlay", initial_size, overlay::view_live_overlay)
+            .options(default_layer_shell_overlay_options());
+        (spec, overlay::LiveOverlayState::empty(Some(ah_for_overlay)))
+    });
 
     let app = app.init(move || {
         let mut st = AppState::new(mode);
@@ -1349,7 +1566,14 @@ fn run_app_with_prefill(mode: SurfaceMode, prefill: Option<String>) {
         st
     });
 
-    rune::run_windows(move |_displays| vec![WindowSpec::from_app("megacook", app)]);
+    rune::run_windows(move |_displays| {
+        if mode == SurfaceMode::FloatingOverlay {
+            // Keep the host window hidden; all live suggestions render through the native OverlaySpec.
+            vec![WindowSpec::from_app("megacook", app).options(overlay_window_options())]
+        } else {
+            vec![WindowSpec::from_app("megacook", app)]
+        }
+    });
 }
 
 /// Native click-through, non-focus-stealing overlay options (uses `zwlr_layer_shell_v1` on Wayland,
@@ -1490,23 +1714,39 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_gating_binds_tab_only_when_visible_and_falls_back_cleanly() {
+    fn shortcut_gating_binds_tab_only_when_visible_and_handles_wayland_once() {
         let settings = AppSettings::default();
+        assert!(!settings.shortcuts.escape_dismisses);
 
-        let hidden = ActiveShortcutPlan::for_state(false, &settings, true);
+        let hidden = ActiveShortcutPlan::for_state(false, &settings, true, false);
         assert_eq!(hidden, ActiveShortcutPlan::empty());
 
-        let visible_tab = ActiveShortcutPlan::for_state(true, &settings, true);
+        let visible_tab = ActiveShortcutPlan::for_state(true, &settings, true, false);
         assert_eq!(visible_tab.accept.as_deref(), Some("tab"));
         assert!(visible_tab.action_menu.as_deref().unwrap().ends_with("+k"));
         assert!(visible_tab.add_to_vocab.as_deref().unwrap().ends_with("+a"));
         assert!(visible_tab.dismiss.as_deref().unwrap().ends_with("+backspace"));
-        assert_eq!(visible_tab.escape_dismiss.as_deref(), Some("escape"));
+        assert_eq!(visible_tab.escape_dismiss, None);
 
-        let visible_fallback = ActiveShortcutPlan::for_state(true, &settings, false);
+        let mut esc_settings = settings.clone();
+        esc_settings.shortcuts.escape_dismisses = true;
+        let visible_esc = ActiveShortcutPlan::for_state(true, &esc_settings, true, false);
+        assert_eq!(visible_esc.escape_dismiss.as_deref(), Some("escape"));
+
+        let visible_fallback = ActiveShortcutPlan::for_state(true, &settings, false, false);
         assert_eq!(
             visible_fallback.accept.as_deref(),
             Some(AcceptShortcut::fallback_accelerator())
         );
+
+        // On Wayland, modifier shortcuts stay bound whether hidden or visible, using Ctrl+Alt+Enter.
+        let wayland_hidden = ActiveShortcutPlan::for_state(false, &esc_settings, true, true);
+        let wayland_visible = ActiveShortcutPlan::for_state(true, &esc_settings, true, true);
+        assert_eq!(wayland_hidden, wayland_visible);
+        assert_eq!(
+            wayland_visible.accept.as_deref(),
+            Some(AcceptShortcut::fallback_accelerator())
+        );
+        assert_eq!(wayland_visible.escape_dismiss, None);
     }
 }

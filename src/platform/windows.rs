@@ -126,6 +126,7 @@ pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
         text: text?,
         anchor,
         caret_bounds,
+        caret_offset: None,
         can_replace_in_place: can_replace,
     })
 }

@@ -82,6 +82,7 @@ if ($Local -ne "") {
   if (-not (Try-DownloadRelease)) {
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("megacook-src-" + [System.Guid]::NewGuid().ToString("N"))
     git clone --depth 1 $Repo $tmp
+    if ($LASTEXITCODE -ne 0) { throw "git clone failed for $Repo" }
     try {
       Install-FromSource $tmp
     } finally {
@@ -91,7 +92,11 @@ if ($Local -ne "") {
 }
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($userPath -notlike "*$Prefix*") {
+if ([string]::IsNullOrEmpty($userPath)) {
+  [Environment]::SetEnvironmentVariable("Path", $Prefix, "User")
+  $env:Path = "$env:Path;$Prefix"
+  Write-Host "Added $Prefix to user PATH."
+} elseif ($userPath -notlike "*$Prefix*") {
   [Environment]::SetEnvironmentVariable("Path", "$userPath;$Prefix", "User")
   $env:Path = "$env:Path;$Prefix"
   Write-Host "Added $Prefix to user PATH."

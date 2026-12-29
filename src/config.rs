@@ -36,9 +36,9 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
     AgentDescriptor {
         id: "grok-build",
         label: "Grok Build",
-        description: "Shows inline ghost suggestions right in the prompt box",
+        description: "Shows a compact suggestion strip above the terminal prompt",
         default_enabled: true,
-        is_terminal_agent: false,
+        is_terminal_agent: true,
         match_patterns: &["grok"],
     },
     AgentDescriptor {
@@ -52,16 +52,16 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
     AgentDescriptor {
         id: "t3code",
         label: "t3code",
-        description: "Desktop app · observed when running",
-        default_enabled: false,
+        description: "Shows inline ghost suggestions right in the prompt box",
+        default_enabled: true,
         is_terminal_agent: false,
         match_patterns: &["t3code", "t3 code"],
     },
     AgentDescriptor {
         id: "antigravity",
         label: "Antigravity",
-        description: "Desktop app · observed when running",
-        default_enabled: false,
+        description: "Shows inline ghost suggestions right in the prompt box",
+        default_enabled: true,
         is_terminal_agent: false,
         match_patterns: &["antigravity", "agy"],
     },
@@ -158,7 +158,7 @@ pub struct ShortcutConfig {
     pub add_to_vocab: String,
     #[serde(default = "default_dismiss_shortcut")]
     pub dismiss: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub escape_dismisses: bool,
 }
 
@@ -205,7 +205,7 @@ impl Default for ShortcutConfig {
             action_menu: default_action_menu_shortcut(),
             add_to_vocab: default_add_vocab_shortcut(),
             dismiss: default_dismiss_shortcut(),
-            escape_dismisses: true,
+            escape_dismisses: false,
         }
     }
 }
@@ -349,8 +349,14 @@ mod tests {
         let path = dir.join("settings.json");
 
         let mut store = SettingsStore::load_from(path.clone());
-        assert!(store.settings.is_agent_enabled("cursor"));
-        assert!(!store.settings.is_agent_enabled("t3code"));
+        for desc in KNOWN_AGENTS {
+            assert!(
+                store.settings.is_agent_enabled(desc.id),
+                "expected agent {} to be enabled by default",
+                desc.id
+            );
+        }
+        assert!(!store.settings.shortcuts.escape_dismisses);
 
         store.settings.set_agent_enabled("cursor", false);
         store.settings.set_agent_enabled("t3code", true);

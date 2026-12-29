@@ -42,6 +42,8 @@ pub struct FocusedDraft {
     /// Per-character / caret rectangle in screen coordinates when the host exposes text bounds.
     /// Unavailable in GPU terminals (Ghostty, Kitty, Alacritty, WezTerm, Windows Terminal).
     pub caret_bounds: Option<ScreenRect>,
+    /// Caret position as a Unicode scalar (char) offset within `text`, when exposed by the OS.
+    pub caret_offset: Option<usize>,
     pub can_replace_in_place: bool,
 }
 
@@ -53,21 +55,69 @@ pub enum OverlayDisplayMode {
     FallbackStrip,
 }
 
-/// Decide between inline ghost text and the fallback strip based on user preference
-/// and whether the focused host exposed valid character/caret screen coordinates.
+/// Returns true only when the caret is at the end of `text` or at the end of its current line
+/// (immediately before `'\n'` or `'\r'`), so inline ghost text will never overlap existing text.
+pub fn is_caret_at_line_end(text: &str, caret_offset: Option<usize>) -> bool {
+    let Some(offset) = caret_offset else {
+        return false;
+    };
+    match text.chars().nth(offset) {
+        None | Some('\n') | Some('\r') => true,
+        Some(_) => false,
+    }
+}
+
+/// Returns true when a screen rect reported by OS accessibility looks usable for window placement.
+/// On Wayland, AT-SPI2 frequently returns window-relative or `(0, 0)` coordinates; those are
+/// rejected so megacook falls back to the bottom-edge strip placement.
+pub fn is_usable_screen_rect(rect: &ScreenRect, is_wayland: bool) -> bool {
+    if !rect.is_valid()
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return false;
+    }
+    if rect.height < 4.0 || rect.width > 10_000.0 || rect.height > 10_000.0 {
+        return false;
+    }
+    if is_wayland && (rect.x < 0.0 || rect.y < 0.0 || (rect.x <= 0.5 && rect.y <= 0.5)) {
+        return false;
+    }
+    true
+}
+
+/// Decide between inline ghost text and the fallback strip based on user preference,
+/// terminal detection, caret-at-line-end check, and usable screen coordinates.
 pub fn select_overlay_mode(
     focused: Option<&FocusedDraft>,
     preference: GhostModePreference,
+) -> OverlayDisplayMode {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    select_overlay_mode_for_env(focused, preference, is_wayland)
+}
+
+pub fn select_overlay_mode_for_env(
+    focused: Option<&FocusedDraft>,
+    preference: GhostModePreference,
+    is_wayland: bool,
 ) -> OverlayDisplayMode {
     if preference == GhostModePreference::FallbackStripOnly {
         return OverlayDisplayMode::FallbackStrip;
     }
     if let Some(draft) = focused {
         let app_l = draft.app_name.to_lowercase();
-        let is_terminal = TERMINAL_APPS.iter().any(|t| app_l.contains(t));
-        if !is_terminal
+        let is_terminal_app = TERMINAL_APPS.iter().any(|t| app_l.contains(t));
+        let is_terminal_agent = KNOWN_AGENTS
+            .iter()
+            .find(|a| a.id == draft.agent_id)
+            .is_some_and(|a| a.is_terminal_agent);
+        if !is_terminal_app
+            && !is_terminal_agent
+            && is_caret_at_line_end(&draft.text, draft.caret_offset)
             && let Some(ref rect) = draft.caret_bounds
-            && rect.is_valid()
+            && is_usable_screen_rect(rect, is_wayland)
         {
             return OverlayDisplayMode::InlineGhost(rect.clone());
         }
@@ -110,6 +160,18 @@ pub trait PlatformBackend: Send + Sync {
         target: &ObservedTarget,
         new_text: &str,
     ) -> Result<(), String>;
+
+    /// Query the screen-space bounding rectangle of the character range `char_start..char_end`
+    /// in the focused input when the OS accessibility backend supports range bounds.
+    fn read_range_bounds(
+        &self,
+        _policy: &PrivacyPolicy,
+        _target: &ObservedTarget,
+        _char_start: usize,
+        _char_end: usize,
+    ) -> Option<ScreenRect> {
+        None
+    }
 }
 
 pub struct OsPlatformBackend;
@@ -126,6 +188,16 @@ impl PlatformBackend for OsPlatformBackend {
         new_text: &str,
     ) -> Result<(), String> {
         apply_text_in_place_verified(policy, target, new_text)
+    }
+
+    fn read_range_bounds(
+        &self,
+        policy: &PrivacyPolicy,
+        target: &ObservedTarget,
+        char_start: usize,
+        char_end: usize,
+    ) -> Option<ScreenRect> {
+        read_range_bounds(policy, target, char_start, char_end)
     }
 }
 
@@ -300,6 +372,27 @@ pub fn apply_text_in_place_verified(
     }
 }
 
+/// Query screen bounds for a character range in the currently focused allowlisted input.
+pub fn read_range_bounds(
+    policy: &PrivacyPolicy,
+    target: &ObservedTarget,
+    char_start: usize,
+    char_end: usize,
+) -> Option<ScreenRect> {
+    if !policy.observing || char_end <= char_start {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_range_bounds(policy, target, char_start, char_end)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, char_start, char_end);
+        None
+    }
+}
+
 /// Read plain text from the OS clipboard (used by Composer fallback for terminal CLIs).
 pub fn read_clipboard_text() -> Option<String> {
     #[cfg(target_os = "linux")]
@@ -415,6 +508,7 @@ mod tests {
                 width: 2.0,
                 height: 20.0,
             }),
+            caret_offset: Some("audit for hidden assumptions".chars().count()),
             can_replace_in_place: true,
         };
         assert!(matches!(
@@ -441,11 +535,59 @@ mod tests {
                 width: 2.0,
                 height: 18.0,
             }),
+            caret_offset: Some("realistic bounced lighting".chars().count()),
             can_replace_in_place: false,
         };
         // GPU terminals always use the fallback strip.
         assert_eq!(
             select_overlay_mode(Some(&ghostty_terminal), GhostModePreference::Auto),
+            OverlayDisplayMode::FallbackStrip
+        );
+
+        // Mid-line caret must fall back to the strip so ghost text never overlaps existing text.
+        let cursor_mid_line = FocusedDraft {
+            caret_offset: Some(4),
+            ..cursor_with_bounds.clone()
+        };
+        assert_eq!(
+            select_overlay_mode_for_env(Some(&cursor_mid_line), GhostModePreference::Auto, false),
+            OverlayDisplayMode::FallbackStrip
+        );
+
+        // End of a non-final line (before '\n') allows inline ghost text.
+        let cursor_multiline_eol = FocusedDraft {
+            text: "fast enough\nnext line".into(),
+            caret_offset: Some("fast enough".chars().count()),
+            ..cursor_with_bounds.clone()
+        };
+        assert!(matches!(
+            select_overlay_mode_for_env(Some(&cursor_multiline_eol), GhostModePreference::Auto, false),
+            OverlayDisplayMode::InlineGhost(_)
+        ));
+
+        // Grok Build is a CLI terminal agent and always uses the fallback strip.
+        let grok_cli = FocusedDraft {
+            app_name: "Grok Build".into(),
+            agent_id: "grok-build".into(),
+            ..cursor_with_bounds.clone()
+        };
+        assert_eq!(
+            select_overlay_mode_for_env(Some(&grok_cli), GhostModePreference::Auto, false),
+            OverlayDisplayMode::FallbackStrip
+        );
+
+        // Unusable (0, 0) Wayland AT-SPI coordinates fall back to the strip.
+        let wayland_zero = FocusedDraft {
+            caret_bounds: Some(ScreenRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.5,
+                height: 18.0,
+            }),
+            ..cursor_with_bounds.clone()
+        };
+        assert_eq!(
+            select_overlay_mode_for_env(Some(&wayland_zero), GhostModePreference::Auto, true),
             OverlayDisplayMode::FallbackStrip
         );
 
@@ -468,6 +610,7 @@ mod tests {
             text: "fix this bug".into(),
             anchor: None,
             caret_bounds: None,
+            caret_offset: None,
             can_replace_in_place: true,
         };
         let target = ObservedTarget::from_focused(&draft);

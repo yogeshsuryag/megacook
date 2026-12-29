@@ -81,6 +81,7 @@ fn make_focused(app: &str, agent: &str, text: &str) -> FocusedDraft {
             height: 60.0,
         }),
         caret_bounds: None,
+        caret_offset: Some(text.chars().count()),
         can_replace_in_place: true,
     }
 }
