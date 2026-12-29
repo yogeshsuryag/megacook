@@ -154,6 +154,11 @@ impl ObservedTarget {
 
 /// Abstraction over OS accessibility so integration tests can drive the live pipeline with a fake source.
 pub trait PlatformBackend: Send + Sync {
+    /// Cheap, non-accessibility check of whether the currently focused foreground window
+    /// belongs to an enabled coding agent. Gates OS accessibility polling.
+    fn foreground_agent(&self, _policy: &PrivacyPolicy) -> Option<String> {
+        Some("mock".to_string())
+    }
     fn read_focused_draft(&self, policy: &PrivacyPolicy) -> Option<FocusedDraft>;
     fn apply_text_in_place_verified(
         &self,
@@ -178,6 +183,10 @@ pub trait PlatformBackend: Send + Sync {
 pub struct OsPlatformBackend;
 
 impl PlatformBackend for OsPlatformBackend {
+    fn foreground_agent(&self, policy: &PrivacyPolicy) -> Option<String> {
+        foreground_agent(policy)
+    }
+
     fn read_focused_draft(&self, policy: &PrivacyPolicy) -> Option<FocusedDraft> {
         read_focused_draft(policy)
     }
@@ -215,13 +224,20 @@ impl Default for PrivacyPolicy {
             observing: true,
             allowed_apps: vec![
                 "cursor".to_string(),
+                "com.todesktop.230313mzl4w4u92".to_string(),
                 "codex".to_string(),
+                "com.openai.codex".to_string(),
                 "opencode".to_string(),
+                "ai.opencode.desktop".to_string(),
                 "grok".to_string(),
+                "grok-build".to_string(),
+                "grok build".to_string(),
                 "antigravity".to_string(),
                 "agy".to_string(),
+                "com.google.antigravity".to_string(),
                 "t3code".to_string(),
                 "t3 code".to_string(),
+                "com.t3tools.t3code".to_string(),
             ],
             include_terminals: false,
         }
@@ -294,20 +310,44 @@ impl PrivacyPolicy {
 
 fn infer_agent_id(matched: &str, app_l: &str, title_l: &str) -> String {
     let combined = format!("{matched} {app_l} {title_l}");
-    if combined.contains("cursor") {
+    if combined.contains("cursor") || combined.contains("com.todesktop.230313mzl4w4u92") {
         "cursor".to_string()
-    } else if combined.contains("codex") {
+    } else if combined.contains("codex") || combined.contains("com.openai.codex") {
         "codex".to_string()
-    } else if combined.contains("opencode") {
+    } else if combined.contains("opencode") || combined.contains("ai.opencode.desktop") {
         "opencode".to_string()
     } else if combined.contains("grok") {
         "grok-build".to_string()
-    } else if combined.contains("antigravity") || combined.contains("agy") {
+    } else if combined.contains("antigravity") || combined.contains("agy") || combined.contains("com.google.antigravity") {
         "antigravity".to_string()
-    } else if combined.contains("t3") {
+    } else if combined.contains("t3") || combined.contains("com.t3tools.t3code") {
         "t3code".to_string()
     } else {
         matched.to_string()
+    }
+}
+
+/// Cheap foreground-window check (zero OS accessibility calls) returning the matched agent ID
+/// if the active foreground window belongs to an enabled coding agent.
+pub fn foreground_agent(policy: &PrivacyPolicy) -> Option<String> {
+    if !policy.observing {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::foreground_agent(policy)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::foreground_agent(policy)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::foreground_agent(policy)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        None
     }
 }
 

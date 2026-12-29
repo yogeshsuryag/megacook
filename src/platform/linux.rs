@@ -331,6 +331,12 @@ fn walk_for_focused_text(
     None
 }
 
+/// Cheap active-window check (X11/Wayland compositor query, zero AT-SPI2 D-Bus calls).
+pub fn foreground_agent(policy: &PrivacyPolicy) -> Option<String> {
+    let win = detect_active_window()?;
+    policy.match_allowed_agent(&win.app_name, &win.window_title)
+}
+
 pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
     // Allowlist check happens BEFORE touching AT-SPI2.
     let win = detect_active_window()?;

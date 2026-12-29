@@ -1,20 +1,44 @@
 param(
+  [switch]$Local,
   [string]$Zip = "",
   [string]$Prefix = "$env:LOCALAPPDATA\megacook\bin",
-  [string]$Repo = "https://github.com/yogeshsuryag/megacook",
+  [string]$Repo = "",
   [switch]$NoHooks,
   [switch]$NoShims,
   [switch]$WithShims,
   [switch]$NoAutostart,
   [switch]$Start,
+  [switch]$NoStart,
   [switch]$Uninstall
 )
 
 $ErrorActionPreference = "Stop"
 
+if ([string]::IsNullOrWhiteSpace($Repo)) {
+  if (-not [string]::IsNullOrWhiteSpace($env:MEGACOOK_REPO)) {
+    $Repo = $env:MEGACOOK_REPO
+  } else {
+    $Repo = "https://github.com/yogeshsuryag/megacook"
+  }
+}
+
 $shimsDir = Join-Path $env:APPDATA "megacook\shims"
 $startMenuShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\megacook.lnk"
 $runKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$runValueName = "tech.hacx.megacook"
+
+function Stop-RunningMegacook {
+  $cliBin = Join-Path $Prefix "megacook.exe"
+  if (Test-Path $cliBin) {
+    try { & $cliBin quit 2>$null } catch {}
+  }
+  for ($i = 0; $i -lt 10; $i++) {
+    $procs = Get-Process -Name "megacook","megacook-gui" -ErrorAction SilentlyContinue
+    if (-not $procs) { break }
+    Start-Sleep -Milliseconds 200
+  }
+  Get-Process -Name "megacook","megacook-gui" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
 
 function Remove-FromUserPath([string]$Entry) {
   $cur = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -23,16 +47,29 @@ function Remove-FromUserPath([string]$Entry) {
   [Environment]::SetEnvironmentVariable("Path", ($parts -join ';'), "User")
 }
 
+function Find-LocalSourceDir {
+  if ($PSScriptRoot) {
+    $scriptCargo = Join-Path $PSScriptRoot "Cargo.toml"
+    if ((Test-Path $scriptCargo) -and (Select-String -Path $scriptCargo -Pattern 'name = "megacook"' -Quiet)) {
+      return $PSScriptRoot
+    }
+  }
+  if ((Test-Path ".\Cargo.toml") -and (Select-String -Path ".\Cargo.toml" -Pattern 'name = "megacook"' -Quiet)) {
+    return (Get-Location).Path
+  }
+  return $null
+}
+
 if ($Uninstall) {
   Write-Host "Uninstalling megacook..."
   $cliBin = Join-Path $Prefix "megacook.exe"
+  Stop-RunningMegacook
   if (Test-Path $cliBin) {
-    try { & $cliBin quit 2>$null } catch {}
     try { & $cliBin shim uninstall 2>$null } catch {}
     try { & $cliBin uninstall --agent all 2>$null } catch {}
   }
   Remove-ItemProperty -Path $runKeyPath -Name "megacook" -ErrorAction SilentlyContinue
-  Remove-ItemProperty -Path $runKeyPath -Name "tech.hacx.megacook" -ErrorAction SilentlyContinue
+  Remove-ItemProperty -Path $runKeyPath -Name $runValueName -ErrorAction SilentlyContinue
   Remove-Item -Force $startMenuShortcut -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $shimsDir -ErrorAction SilentlyContinue
   Remove-Item -Force (Join-Path $Prefix "megacook.exe") -ErrorAction SilentlyContinue
@@ -52,6 +89,7 @@ function Install-FromSource([string]$SrcDir) {
   try {
     cargo build --release --bins
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    Stop-RunningMegacook
     Copy-Item -Force "target\release\megacook.exe" (Join-Path $Prefix "megacook.exe")
     Copy-Item -Force "target\release\megacook-gui.exe" (Join-Path $Prefix "megacook-gui.exe")
     if (Test-Path "assets\icons\megacook.ico") {
@@ -61,6 +99,8 @@ function Install-FromSource([string]$SrcDir) {
     Pop-Location
   }
 }
+
+$localDir = Find-LocalSourceDir
 
 if ($Zip -ne "") {
   $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("megacook-zip-" + [System.Guid]::NewGuid().ToString("N"))
@@ -72,8 +112,11 @@ if ($Zip -ne "") {
   } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
   }
-} elseif ((Test-Path ".\Cargo.toml") -and (Select-String -Path ".\Cargo.toml" -Pattern 'name = "megacook"' -Quiet)) {
-  Install-FromSource (Get-Location).Path
+} elseif ($Local) {
+  if (-not $localDir) { throw "-Local specified, but Cargo.toml for megacook was not found in script dir or cwd." }
+  Install-FromSource $localDir
+} elseif ($localDir) {
+  Install-FromSource $localDir
 } else {
   $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("megacook-src-" + [System.Guid]::NewGuid().ToString("N"))
   git clone --depth 1 $Repo $tmp
@@ -109,8 +152,9 @@ $sc.Save()
 Write-Host "Installed Start Menu shortcut: $startMenuShortcut"
 
 if (-not $NoAutostart) {
-  Set-ItemProperty -Path $runKeyPath -Name "megacook" -Value ('"' + $guiBin + '" --background')
-  Write-Host "Registered login autostart in HKCU\...\Run"
+  Remove-ItemProperty -Path $runKeyPath -Name "megacook" -ErrorAction SilentlyContinue
+  Set-ItemProperty -Path $runKeyPath -Name $runValueName -Value ('"' + $guiBin + '" --background')
+  Write-Host "Registered login autostart in HKCU\...\Run ($runValueName)"
 }
 
 if (-not $NoHooks) {
@@ -132,8 +176,9 @@ if (-not $NoShims) {
   Write-Host "Prepended $shimsDir to user PATH (ahead of real agent binaries)."
 }
 
-if ($Start) {
+if (-not $NoStart) {
   Start-Process -FilePath $guiBin -ArgumentList "--background"
+  Write-Host "Started megacook in the background (quit anytime with 'megacook quit')."
 }
 
 Write-Host ""

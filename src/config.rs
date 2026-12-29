@@ -30,7 +30,7 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         is_terminal_agent: true,
         has_gui: true,
         cli_binaries: &["cursor-agent", "agent"],
-        match_patterns: &["cursor"],
+        match_patterns: &["cursor", "com.todesktop.230313mzl4w4u92"],
     },
     AgentDescriptor {
         id: "codex",
@@ -40,7 +40,7 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         is_terminal_agent: true,
         has_gui: true,
         cli_binaries: &["codex"],
-        match_patterns: &["codex"],
+        match_patterns: &["codex", "com.openai.codex"],
     },
     AgentDescriptor {
         id: "grok-build",
@@ -50,7 +50,7 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         is_terminal_agent: true,
         has_gui: true,
         cli_binaries: &["grok"],
-        match_patterns: &["grok"],
+        match_patterns: &["grok", "grok-build", "grok build"],
     },
     AgentDescriptor {
         id: "opencode",
@@ -60,7 +60,7 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         is_terminal_agent: true,
         has_gui: true,
         cli_binaries: &["opencode"],
-        match_patterns: &["opencode"],
+        match_patterns: &["opencode", "ai.opencode.desktop"],
     },
     AgentDescriptor {
         id: "t3code",
@@ -70,7 +70,7 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         is_terminal_agent: false,
         has_gui: true,
         cli_binaries: &[],
-        match_patterns: &["t3code", "t3 code"],
+        match_patterns: &["t3code", "t3 code", "com.t3tools.t3code"],
     },
     AgentDescriptor {
         id: "antigravity",
@@ -80,7 +80,7 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         is_terminal_agent: true,
         has_gui: true,
         cli_binaries: &["agy"],
-        match_patterns: &["antigravity", "agy"],
+        match_patterns: &["antigravity", "agy", "com.google.antigravity"],
     },
 ];
 
@@ -182,11 +182,8 @@ pub struct ShortcutConfig {
 }
 
 fn default_open_launcher_shortcut() -> String {
-    if cfg!(target_os = "macos") {
-        "cmd+alt+m".to_string()
-    } else {
-        "ctrl+alt+m".to_string()
-    }
+    // Ctrl+Alt+M avoids macOS Cmd+Alt+M (Minimize All) and Windows Alt+Space (window menu).
+    "ctrl+alt+m".to_string()
 }
 
 fn default_action_menu_shortcut() -> String {

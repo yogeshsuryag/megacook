@@ -2,18 +2,21 @@
 set -euo pipefail
 
 # megacook installer for Linux and macOS
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${MEGACOOK_REPO:-https://github.com/yogeshsuryag/megacook}"
 PREFIX="${MEGACOOK_PREFIX:-$HOME/.local/bin}"
 INSTALL_HOOKS=1
 INSTALL_SHIMS=1
 INSTALL_AUTOSTART=1
-START_BG=0
+START_BG=1
+FORCE_LOCAL=0
 ZIP_FILE=""
 PREBUILT_BIN=""
 UNINSTALL=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --local) FORCE_LOCAL=1; shift ;;
     --zip) ZIP_FILE="$2"; shift 2 ;;
     --prefix) PREFIX="$2"; shift 2 ;;
     --bin) PREBUILT_BIN="$2"; shift 2 ;;
@@ -22,17 +25,19 @@ while [[ $# -gt 0 ]]; do
     --no-shims) INSTALL_SHIMS=0; shift ;;
     --no-autostart) INSTALL_AUTOSTART=0; shift ;;
     --start) START_BG=1; shift ;;
+    --no-start) START_BG=0; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     -h|--help)
       cat <<'EOF'
 Usage: install.sh [OPTIONS]
+  --local            Build and install from the local megacook checkout (script dir or cwd)
   --zip <path>       Install from a local megacook source zip
   --prefix <dir>     Binary install directory (default: ~/.local/bin)
   --bin <path>       Install an existing prebuilt megacook binary (skips cargo build)
   --no-hooks         Skip coding-agent hook and SKILL.md setup
-  --no-shims         Opt out of automatic CLI wrapper shims and shell PATH block
+  --no-shims         Opt out of automatic CLI wrapper shims (still adds PREFIX to PATH)
   --no-autostart     Opt out of launch-at-login registration
-  --start            Start megacook in the background right after installing
+  --no-start         Do not start megacook in the background after installing
   --uninstall        Remove megacook binary, app entry, autostart, icons, shims, and shell PATH block
 EOF
       exit 0
@@ -44,12 +49,24 @@ done
 OS_NAME="$(uname -s)"
 if [[ "$OS_NAME" == "Darwin" ]]; then
   SHIMS_DIR="$HOME/Library/Application Support/megacook/shims"
+  APP_BUNDLE="$HOME/Applications/megacook.app"
 else
   SHIMS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/megacook/shims"
+  APP_BUNDLE=""
 fi
 
 SHIM_MARK_START="# >>> megacook shims >>>"
 SHIM_MARK_END="# <<< megacook shims <<<"
+
+stop_running_megacook() {
+  if [[ -x "$PREFIX/megacook" ]]; then
+    "$PREFIX/megacook" quit >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$APP_BUNDLE" && -x "$APP_BUNDLE/Contents/MacOS/megacook" ]]; then
+    "$APP_BUNDLE/Contents/MacOS/megacook" quit >/dev/null 2>&1 || true
+  fi
+  sleep 0.3
+}
 
 remove_shell_shim_block() {
   local rc="$1"
@@ -61,39 +78,78 @@ remove_shell_shim_block() {
       $0 == e { skip=0; next }
       !skip { print }
     ' "$rc" > "$tmp_rc"
-    mv "$tmp_rc" "$rc"
+    # Write back in place so symlinked dotfiles and file permissions survive
+    cat "$tmp_rc" > "$rc"
+    rm -f "$tmp_rc"
     echo "Removed megacook PATH block from $rc"
   fi
 }
 
-add_shell_shim_block_posix() {
+add_shell_path_block_posix() {
   local rc="$1"
+  local include_shims="$2"
   [[ -f "$rc" ]] || return 0
   remove_shell_shim_block "$rc"
-  cat >> "$rc" <<EOF
+  if [[ "$include_shims" -eq 1 ]]; then
+    cat >> "$rc" <<EOF
 $SHIM_MARK_START
-export PATH="$SHIMS_DIR:\$PATH"
+export PATH="$SHIMS_DIR:$PREFIX:\$PATH"
 $SHIM_MARK_END
 EOF
-  echo "Added reversible megacook shims PATH block to $rc"
+  else
+    cat >> "$rc" <<EOF
+$SHIM_MARK_START
+export PATH="$PREFIX:\$PATH"
+$SHIM_MARK_END
+EOF
+  fi
+  echo "Added reversible megacook PATH block to $rc"
 }
 
-add_shell_shim_block_fish() {
+add_shell_path_block_fish() {
   local rc="$1"
+  local include_shims="$2"
   [[ -f "$rc" ]] || return 0
   remove_shell_shim_block "$rc"
-  cat >> "$rc" <<EOF
+  if [[ "$include_shims" -eq 1 ]]; then
+    cat >> "$rc" <<EOF
 $SHIM_MARK_START
+fish_add_path -p "$PREFIX"
 fish_add_path -p "$SHIMS_DIR"
 $SHIM_MARK_END
 EOF
-  echo "Added reversible megacook shims PATH block to $rc"
+  else
+    cat >> "$rc" <<EOF
+$SHIM_MARK_START
+fish_add_path -p "$PREFIX"
+$SHIM_MARK_END
+EOF
+  fi
+  echo "Added reversible megacook PATH block to $rc"
+}
+
+ensure_login_shell_rc_exists() {
+  local login_shell
+  login_shell="$(basename "${SHELL:-bash}")"
+  case "$login_shell" in
+    zsh)
+      [[ -e "$HOME/.zshrc" ]] || touch "$HOME/.zshrc"
+      ;;
+    fish)
+      local fish_rc="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+      mkdir -p "$(dirname "$fish_rc")"
+      [[ -e "$fish_rc" ]] || touch "$fish_rc"
+      ;;
+    *)
+      [[ -e "$HOME/.bashrc" ]] || touch "$HOME/.bashrc"
+      ;;
+  esac
 }
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
   echo "Uninstalling megacook..."
+  stop_running_megacook
   if [[ -x "$PREFIX/megacook" ]]; then
-    "$PREFIX/megacook" quit >/dev/null 2>&1 || true
     "$PREFIX/megacook" shim uninstall >/dev/null 2>&1 || true
     "$PREFIX/megacook" uninstall --agent all >/dev/null 2>&1 || true
   fi
@@ -111,7 +167,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
       launchctl unload -w "$PLIST" >/dev/null 2>&1 || true
       rm -f "$PLIST"
     fi
-    rm -rf "$HOME/Applications/megacook.app"
+    rm -rf "$APP_BUNDLE"
   else
     rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/megacook.desktop"
     rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/megacook.desktop"
@@ -126,20 +182,79 @@ fi
 
 mkdir -p "$PREFIX"
 SRC_DIR=""
+BUILT_BIN=""
 
-install_icons_and_app_entry() {
-  local src_root="$1"
-  local icon_dir="$src_root/assets/icons"
+find_local_source_dir() {
+  if [[ -f "$SCRIPT_DIR/Cargo.toml" ]] && grep -q 'name = "megacook"' "$SCRIPT_DIR/Cargo.toml" 2>/dev/null; then
+    echo "$SCRIPT_DIR"
+    return 0
+  fi
+  if [[ -f "./Cargo.toml" ]] && grep -q 'name = "megacook"' ./Cargo.toml 2>/dev/null; then
+    pwd
+    return 0
+  fi
+  return 1
+}
+
+build_from_source_dir() {
+  local dir="$1"
+  SRC_DIR="$dir"
+  echo "Building megacook from source in $dir..."
+  (cd "$dir" && cargo build --release --bin megacook)
+  BUILT_BIN="$dir/target/release/megacook"
+}
+
+if [[ -n "$PREBUILT_BIN" ]]; then
+  BUILT_BIN="$PREBUILT_BIN"
+  if local_src="$(find_local_source_dir 2>/dev/null)"; then
+    SRC_DIR="$local_src"
+  fi
+elif [[ -n "$ZIP_FILE" ]]; then
+  TMP_ZIP="$(mktemp -d)"
+  trap 'rm -rf "$TMP_ZIP"' EXIT
+  unzip -q "$ZIP_FILE" -d "$TMP_ZIP"
+  CARGO_TOML="$(find "$TMP_ZIP" -maxdepth 2 -name Cargo.toml | head -n 1)"
+  if [[ -z "$CARGO_TOML" ]]; then
+    echo "Error: Cargo.toml not found inside $ZIP_FILE" >&2
+    exit 1
+  fi
+  build_from_source_dir "$(dirname "$CARGO_TOML")"
+elif [[ "$FORCE_LOCAL" -eq 1 ]]; then
+  if local_src="$(find_local_source_dir 2>/dev/null)"; then
+    build_from_source_dir "$local_src"
+  else
+    echo "Error: --local specified, but Cargo.toml for megacook was not found in $SCRIPT_DIR or cwd." >&2
+    exit 1
+  fi
+elif local_src="$(find_local_source_dir 2>/dev/null)"; then
+  build_from_source_dir "$local_src"
+else
+  TMP_CLONE="$(mktemp -d)"
+  trap 'rm -rf "$TMP_CLONE"' EXIT
+  git clone --depth 1 "$REPO" "$TMP_CLONE/megacook"
+  build_from_source_dir "$TMP_CLONE/megacook"
+fi
+
+# Stop any running megacook instance cleanly before replacing binaries
+stop_running_megacook
+
+install_binary_and_app_entry() {
+  local bin_src="$1"
+  local icon_dir=""
+  if [[ -n "$SRC_DIR" ]]; then
+    icon_dir="$SRC_DIR/assets/icons"
+  fi
 
   if [[ "$OS_NAME" == "Darwin" ]]; then
-    local app_bundle="$HOME/Applications/megacook.app"
-    mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
-    cp "$PREFIX/megacook" "$app_bundle/Contents/MacOS/megacook"
-    chmod +x "$app_bundle/Contents/MacOS/megacook"
-    if [[ -f "$icon_dir/megacook.icns" ]]; then
-      cp "$icon_dir/megacook.icns" "$app_bundle/Contents/Resources/megacook.icns"
+    # Install the single canonical Mach-O binary inside megacook.app and symlink $PREFIX/megacook
+    # to it so CLI invocations and Finder/LaunchAgent launches share one TCC Accessibility identity
+    # and one single running instance.
+    mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+    install -m 755 "$bin_src" "$APP_BUNDLE/Contents/MacOS/megacook"
+    if [[ -n "$icon_dir" && -f "$icon_dir/megacook.icns" ]]; then
+      cp "$icon_dir/megacook.icns" "$APP_BUNDLE/Contents/Resources/megacook.icns"
     fi
-    cat > "$app_bundle/Contents/Info.plist" <<'PLIST'
+    cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -168,9 +283,10 @@ install_icons_and_app_entry() {
 </plist>
 PLIST
     if command -v codesign >/dev/null 2>&1; then
-      codesign --force --deep --sign - "$app_bundle" >/dev/null 2>&1 || true
+      codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
     fi
-    echo "Installed macOS app bundle: $app_bundle"
+    ln -sf "$APP_BUNDLE/Contents/MacOS/megacook" "$PREFIX/megacook"
+    echo "Installed macOS app bundle: $APP_BUNDLE (symlinked at $PREFIX/megacook)"
 
     if [[ "$INSTALL_AUTOSTART" -eq 1 ]]; then
       mkdir -p "$HOME/Library/LaunchAgents"
@@ -183,7 +299,7 @@ PLIST
   <string>tech.hacx.megacook</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$app_bundle/Contents/MacOS/megacook</string>
+    <string>$APP_BUNDLE/Contents/MacOS/megacook</string>
     <string>--background</string>
   </array>
   <key>RunAtLoad</key>
@@ -198,15 +314,18 @@ EOF
       echo "Installed LaunchAgent: $HOME/Library/LaunchAgents/tech.hacx.megacook.plist"
     fi
   else
+    install -m 755 "$bin_src" "$PREFIX/megacook"
     local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
     local config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
     mkdir -p "$data_home/applications"
-    for sz in 16 32 48 64 128 256 512; do
-      if [[ -f "$icon_dir/megacook-${sz}.png" ]]; then
-        mkdir -p "$data_home/icons/hicolor/${sz}x${sz}/apps"
-        cp "$icon_dir/megacook-${sz}.png" "$data_home/icons/hicolor/${sz}x${sz}/apps/megacook.png"
-      fi
-    done
+    if [[ -n "$icon_dir" ]]; then
+      for sz in 16 32 48 64 128 256 512; do
+        if [[ -f "$icon_dir/megacook-${sz}.png" ]]; then
+          mkdir -p "$data_home/icons/hicolor/${sz}x${sz}/apps"
+          cp "$icon_dir/megacook-${sz}.png" "$data_home/icons/hicolor/${sz}x${sz}/apps/megacook.png"
+        fi
+      done
+    fi
 
     cat > "$data_home/applications/megacook.desktop" <<EOF
 [Desktop Entry]
@@ -239,43 +358,8 @@ EOF
   fi
 }
 
-install_from_source_dir() {
-  local dir="$1"
-  SRC_DIR="$dir"
-  echo "Building megacook from source in $dir..."
-  (cd "$dir" && cargo build --release --bin megacook)
-  install -m 755 "$dir/target/release/megacook" "$PREFIX/megacook"
-}
+install_binary_and_app_entry "$BUILT_BIN"
 
-if [[ -n "$PREBUILT_BIN" ]]; then
-  install -m 755 "$PREBUILT_BIN" "$PREFIX/megacook"
-  if [[ -d "./assets/icons" ]]; then
-    SRC_DIR="."
-  fi
-elif [[ -n "$ZIP_FILE" ]]; then
-  TMP_ZIP="$(mktemp -d)"
-  trap 'rm -rf "$TMP_ZIP"' EXIT
-  unzip -q "$ZIP_FILE" -d "$TMP_ZIP"
-  CARGO_TOML="$(find "$TMP_ZIP" -maxdepth 2 -name Cargo.toml | head -n 1)"
-  if [[ -z "$CARGO_TOML" ]]; then
-    echo "Error: Cargo.toml not found inside $ZIP_FILE" >&2
-    exit 1
-  fi
-  install_from_source_dir "$(dirname "$CARGO_TOML")"
-elif [[ -f "./Cargo.toml" ]] && grep -q 'name = "megacook"' ./Cargo.toml 2>/dev/null; then
-  install_from_source_dir "."
-else
-  TMP_CLONE="$(mktemp -d)"
-  trap 'rm -rf "$TMP_CLONE"' EXIT
-  git clone --depth 1 "$REPO" "$TMP_CLONE/megacook"
-  install_from_source_dir "$TMP_CLONE/megacook"
-fi
-
-if [[ -n "$SRC_DIR" ]]; then
-  install_icons_and_app_entry "$SRC_DIR"
-fi
-
-ORIG_PATH="$PATH"
 export PATH="$PREFIX:$PATH"
 
 if [[ "$INSTALL_HOOKS" -eq 1 ]]; then
@@ -286,20 +370,18 @@ fi
 if [[ "$INSTALL_SHIMS" -eq 1 ]]; then
   echo "Installing automatic CLI PTY wrapper shims (opt out anytime with 'megacook shim uninstall')..."
   "$PREFIX/megacook" shim install || true
-  add_shell_shim_block_posix "$HOME/.bashrc"
-  add_shell_shim_block_posix "$HOME/.zshrc"
-  add_shell_shim_block_fish "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
 fi
+
+# Ensure user's login shell rc exists and receives a reversible PATH block (shims + PREFIX)
+ensure_login_shell_rc_exists
+add_shell_path_block_posix "$HOME/.bashrc" "$INSTALL_SHIMS"
+add_shell_path_block_posix "$HOME/.zshrc" "$INSTALL_SHIMS"
+add_shell_path_block_fish "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish" "$INSTALL_SHIMS"
 
 if [[ "$START_BG" -eq 1 ]]; then
   nohup "$PREFIX/megacook" --background >/dev/null 2>&1 &
+  echo "Started megacook in the background (quit anytime with 'megacook quit')."
 fi
 
 echo ""
 "$PREFIX/megacook" doctor || true
-
-if [[ ":$ORIG_PATH:" != *":$PREFIX:"* ]]; then
-  echo ""
-  echo "Add $PREFIX to your shell PATH:"
-  echo "  export PATH="$PREFIX:\$PATH""
-fi

@@ -1167,7 +1167,12 @@ fn spawn_background_daemon() {
         .map(|p| p.join("megacook-gui.exe"))
         .filter(|p| p.is_file())
         .unwrap_or(cur);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let daemon_exe = dirs::home_dir()
+        .map(|h| h.join("Applications/megacook.app/Contents/MacOS/megacook"))
+        .filter(|p| p.is_file())
+        .unwrap_or(cur);
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let daemon_exe = cur;
 
     let mut cmd = std::process::Command::new(daemon_exe);

@@ -190,6 +190,12 @@ fn read_text_pattern_caret(
     (caret_offset, caret_bounds)
 }
 
+/// Cheap Win32 foreground-window check (GetForegroundWindow + exe name, zero UIA COM calls).
+pub fn foreground_agent(policy: &PrivacyPolicy) -> Option<String> {
+    let (app_name, window_title) = foreground_app_and_title()?;
+    policy.match_allowed_agent(&app_name, &window_title)
+}
+
 pub fn read_focused_draft(policy: &PrivacyPolicy) -> Option<FocusedDraft> {
     // Allowlist check happens BEFORE creating UIA or reading any element text.
     let (app_name, title) = foreground_app_and_title()?;

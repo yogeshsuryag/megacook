@@ -24,17 +24,16 @@ pub fn macos_launch_agent_path() -> PathBuf {
 
 #[cfg(not(target_os = "windows"))]
 fn preferred_gui_exe() -> PathBuf {
-    let cur = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("megacook"));
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "macos")]
     {
-        if let Some(parent) = cur.parent() {
-            let gui = parent.join("megacook-gui.exe");
-            if gui.is_file() {
-                return gui;
+        if let Some(home) = dirs::home_dir() {
+            let bundle_exe = home.join("Applications/megacook.app/Contents/MacOS/megacook");
+            if bundle_exe.is_file() {
+                return bundle_exe;
             }
         }
     }
-    cur
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("megacook"))
 }
 
 /// Enable or disable Launch at Login for megacook (launches hidden with `--background`).

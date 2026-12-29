@@ -254,11 +254,15 @@ fn frontmost_app_and_title() -> Option<(String, String)> {
     let script = r#"tell application "System Events"
         set p to first application process whose frontmost is true
         set appName to name of p
+        set bundleId to ""
+        try
+            set bundleId to bundle identifier of p
+        end try
         set winTitle to ""
         try
             set winTitle to name of front window of p
         end try
-        return appName & linefeed & winTitle
+        return appName & linefeed & bundleId & linefeed & winTitle
     end tell"#;
     let out = Command::new("osascript").args(["-e", script]).output().ok()?;
     if !out.status.success() {
@@ -267,8 +271,23 @@ fn frontmost_app_and_title() -> Option<(String, String)> {
     let s = String::from_utf8_lossy(&out.stdout);
     let mut lines = s.lines();
     let app = lines.next().unwrap_or("").trim().to_string();
+    let bundle_id = lines.next().unwrap_or("").trim().to_string();
     let title = lines.next().unwrap_or("").trim().to_string();
-    (!app.is_empty()).then_some((app, title))
+    if app.is_empty() && bundle_id.is_empty() {
+        return None;
+    }
+    let identity = if bundle_id.is_empty() {
+        app
+    } else {
+        format!("{app} ({bundle_id})")
+    };
+    Some((identity, title))
+}
+
+/// Cheap frontmost-application identity check (name + CFBundleIdentifier, zero AXUIElement calls).
+pub fn foreground_agent(policy: &PrivacyPolicy) -> Option<String> {
+    let (app_identity, window_title) = frontmost_app_and_title()?;
+    policy.match_allowed_agent(&app_identity, &window_title)
 }
 
 fn copy_focused_element() -> Option<AXUIElementRef> {

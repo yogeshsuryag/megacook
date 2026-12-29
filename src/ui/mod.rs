@@ -631,10 +631,11 @@ audit it for hidden assumptions".to_string();
     }
 
     pub fn cycle_open_launcher_shortcut(&mut self) {
+        // Non-conflicting presets (avoids macOS Cmd+Alt+M Minimize All & Windows Alt+Space window menu)
         let presets: &[&str] = if cfg!(target_os = "macos") {
-            &["cmd+alt+m", "cmd+shift+m", "alt+space"]
+            &["ctrl+alt+m", "ctrl+shift+m", "cmd+ctrl+m"]
         } else {
-            &["ctrl+alt+m", "ctrl+shift+m", "alt+space"]
+            &["ctrl+alt+m", "ctrl+shift+m", "ctrl+alt+p"]
         };
         let cur = self.settings_store.settings.shortcuts.open_launcher.as_str();
         let idx = presets.iter().position(|p| *p == cur).unwrap_or(0);
@@ -1898,12 +1899,20 @@ fn spawn_observer_thread(
         let mut last_state: Option<(String, String, String)> = None;
         let mut last_proc_scan = std::time::Instant::now() - Duration::from_secs(10);
         let mut cached_running = crate::platform::agents::RunningAgents::default();
+        let mut last_fg_was_agent = false;
 
         loop {
-            let sleep_ms = if cached_running.has_any_gui() { 250 } else { 1500 };
+            let sleep_ms = if last_fg_was_agent {
+                250
+            } else if cached_running.has_any() {
+                500
+            } else {
+                1200
+            };
             std::thread::sleep(Duration::from_millis(sleep_ms));
 
             if !observing_flag.load(Ordering::Acquire) {
+                last_fg_was_agent = false;
                 if last_state.take().is_some() {
                     let mut g = shared_obs.lock().unwrap_or_else(|e| e.into_inner());
                     *g = Some(ObservedSnapshot {
@@ -1916,17 +1925,19 @@ fn spawn_observer_thread(
                 continue;
             }
 
-            if last_proc_scan.elapsed() >= Duration::from_secs(2) {
+            // Process scan is ONLY an idle-interval hint + unwrapped interactive CLI detector;
+            // it never gates accessibility observation.
+            if last_proc_scan.elapsed() >= Duration::from_secs(3) {
                 last_proc_scan = std::time::Instant::now();
                 cached_running = crate::platform::agents::detect_running_agents();
 
-                if !cached_running.cli_agents.is_empty()
+                if !cached_running.unwrapped_cli_agents.is_empty()
                     && !notice_shown_flag.load(Ordering::Relaxed)
                 {
-                    let agent = cached_running.cli_agents[0];
+                    let agent = cached_running.unwrapped_cli_agents[0];
                     if let Ok(mut slot) = pending_unwrapped_notice.lock() {
                         *slot = Some(format!(
-                            "Detected '{agent}' CLI running unwrapped. Run 'megacook shim install' or 'megacook run {agent}' for live prompt suggestions."
+                            "Detected '{agent}' CLI running unwrapped in a terminal. Run 'megacook shim install' or 'megacook run {agent}' for live prompt suggestions."
                         ));
                     }
                     notice_shown_flag.store(true, Ordering::Relaxed);
@@ -1934,7 +1945,14 @@ fn spawn_observer_thread(
                 }
             }
 
-            if !cached_running.has_any_gui() {
+            let policy = shared_policy
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+
+            // Gate accessibility work strictly on the foreground window's app/process identity.
+            if platform.foreground_agent(&policy).is_none() {
+                last_fg_was_agent = false;
                 if last_state.take().is_some() {
                     let mut g = shared_obs.lock().unwrap_or_else(|e| e.into_inner());
                     *g = Some(ObservedSnapshot {
@@ -1946,11 +1964,8 @@ fn spawn_observer_thread(
                 }
                 continue;
             }
+            last_fg_was_agent = true;
 
-            let policy = shared_policy
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
             let focused = platform.read_focused_draft(&policy);
             let sig = focused
                 .as_ref()
