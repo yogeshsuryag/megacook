@@ -9,10 +9,12 @@ param(
   [switch]$NoAutostart,
   [switch]$Start,
   [switch]$NoStart,
-  [switch]$Uninstall
+  [switch]$Uninstall,
+  [switch]$FromSource
 )
 
 $ErrorActionPreference = "Stop"
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 
 if ([string]::IsNullOrWhiteSpace($Repo)) {
   if (-not [string]::IsNullOrWhiteSpace($env:MEGACOOK_REPO)) {
@@ -83,6 +85,117 @@ if ($Uninstall) {
 
 New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
 
+function Get-ReleaseBase {
+  $base = $Repo.TrimEnd('/')
+  if ($base.EndsWith('.git')) { $base = $base.Substring(0, $base.Length - 4) }
+  if (-not [string]::IsNullOrWhiteSpace($env:MEGACOOK_VERSION)) {
+    return "$base/releases/download/$($env:MEGACOOK_VERSION)"
+  }
+  return "$base/releases/latest/download"
+}
+
+function Get-ReleaseTargets {
+  $arch = $env:PROCESSOR_ARCHITEW6432
+  if ([string]::IsNullOrWhiteSpace($arch)) { $arch = $env:PROCESSOR_ARCHITECTURE }
+  switch ("$arch".ToUpperInvariant()) {
+    "AMD64" { return @("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu") }
+    "ARM64" { return @("aarch64-pc-windows-msvc") }
+    default { return @() }
+  }
+}
+
+# Downloads the prebuilt release zip for this CPU and verifies it against SHA256SUMS.
+# Returns the extracted directory, or $null so the caller falls back to a source build.
+# Throws on a checksum mismatch.
+function Get-PrebuiltRelease {
+  $targets = @(Get-ReleaseTargets)
+  if ($targets.Count -eq 0) {
+    Write-Host "No prebuilt megacook target for this CPU architecture."
+    return $null
+  }
+  $base = Get-ReleaseBase
+  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("megacook-prebuilt-" + [System.Guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+  $sums = Join-Path $tmp "SHA256SUMS"
+  try {
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums
+  } catch {
+    Write-Host "Could not download SHA256SUMS from $base."
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    return $null
+  }
+  $sumLines = Get-Content $sums
+  foreach ($t in $targets) {
+    $asset = "megacook-$t.zip"
+    $zipPath = Join-Path $tmp $asset
+    Write-Host "Looking for prebuilt megacook ($asset) at $base ..."
+    try {
+      Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $zipPath
+    } catch {
+      continue
+    }
+    $expected = $null
+    foreach ($line in $sumLines) {
+      $parts = $line.Trim() -split '\s+'
+      if ($parts.Count -ge 2 -and $parts[1].TrimStart('*') -eq $asset) { $expected = $parts[0].ToLowerInvariant(); break }
+    }
+    if (-not $expected) {
+      Write-Host "No checksum listed for $asset."
+      continue
+    }
+    $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+      Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+      throw "SHA256 mismatch for $asset (expected $expected, got $actual). Aborting."
+    }
+    Write-Host "Verified SHA256 of $asset."
+    $out = Join-Path $tmp "extracted"
+    Expand-Archive -Path $zipPath -DestinationPath $out -Force
+    if (-not (Test-Path (Join-Path $out "megacook.exe"))) {
+      $nested = Get-ChildItem -Path $out -Filter megacook.exe -Recurse -Depth 2 | Select-Object -First 1
+      if ($nested) { $out = $nested.DirectoryName }
+    }
+    if (-not (Test-Path (Join-Path $out "megacook.exe"))) {
+      Write-Host "Prebuilt archive did not contain megacook.exe."
+      continue
+    }
+    Write-Host "Using prebuilt megacook release binary for $t."
+    return $out
+  }
+  Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+  return $null
+}
+
+function Install-Prebuilt([string]$Dir) {
+  Stop-RunningMegacook
+  Copy-Item -Force (Join-Path $Dir "megacook.exe") (Join-Path $Prefix "megacook.exe")
+  $gui = Join-Path $Dir "megacook-gui.exe"
+  if (Test-Path $gui) {
+    Copy-Item -Force $gui (Join-Path $Prefix "megacook-gui.exe")
+  } else {
+    Copy-Item -Force (Join-Path $Dir "megacook.exe") (Join-Path $Prefix "megacook-gui.exe")
+  }
+  $ico = Join-Path $Dir "assets\icons\megacook.ico"
+  if (Test-Path $ico) {
+    Copy-Item -Force $ico (Join-Path $Prefix "megacook.ico")
+  }
+}
+
+function Install-FromSourceOrClone {
+  if ($localDir) {
+    Install-FromSource $localDir
+    return
+  }
+  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("megacook-src-" + [System.Guid]::NewGuid().ToString("N"))
+  git clone --depth 1 $Repo $tmp
+  if ($LASTEXITCODE -ne 0) { throw "git clone failed for $Repo" }
+  try {
+    Install-FromSource $tmp
+  } finally {
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+  }
+}
+
 function Install-FromSource([string]$SrcDir) {
   Write-Host "Building megacook (CLI + GUI-subsystem launcher) from $SrcDir..."
   Push-Location $SrcDir
@@ -115,16 +228,18 @@ if ($Zip -ne "") {
 } elseif ($Local) {
   if (-not $localDir) { throw "-Local specified, but Cargo.toml for megacook was not found in script dir or cwd." }
   Install-FromSource $localDir
-} elseif ($localDir) {
-  Install-FromSource $localDir
 } else {
-  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("megacook-src-" + [System.Guid]::NewGuid().ToString("N"))
-  git clone --depth 1 $Repo $tmp
-  if ($LASTEXITCODE -ne 0) { throw "git clone failed for $Repo" }
-  try {
-    Install-FromSource $tmp
-  } finally {
-    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+  $prebuilt = $null
+  if (-not $FromSource) {
+    $prebuilt = Get-PrebuiltRelease
+  }
+  if ($prebuilt) {
+    Install-Prebuilt $prebuilt
+  } else {
+    if (-not $FromSource) {
+      Write-Host "Falling back to building megacook from source with cargo..."
+    }
+    Install-FromSourceOrClone
   }
 }
 

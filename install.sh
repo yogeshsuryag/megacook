@@ -13,6 +13,7 @@ FORCE_LOCAL=0
 ZIP_FILE=""
 PREBUILT_BIN=""
 UNINSTALL=0
+FROM_SOURCE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -27,9 +28,14 @@ while [[ $# -gt 0 ]]; do
     --start) START_BG=1; shift ;;
     --no-start) START_BG=0; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
+    --from-source) FROM_SOURCE=1; shift ;;
     -h|--help)
       cat <<'EOF'
 Usage: install.sh [OPTIONS]
+  By default, downloads the prebuilt megacook release binary for this OS/CPU from
+  GitHub Releases (verified against SHA256SUMS) and falls back to a cargo source
+  build if no matching prebuilt binary is available.
+  --from-source      Skip the prebuilt download and build from source with cargo
   --local            Build and install from the local megacook checkout (script dir or cwd)
   --zip <path>       Install from a local megacook source zip
   --prefix <dir>     Binary install directory (default: ~/.local/bin)
@@ -204,16 +210,121 @@ build_from_source_dir() {
   BUILT_BIN="$dir/target/release/megacook"
 }
 
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+download_file() {
+  local url="$1" out="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 -o "$out" "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$out" "$url"
+  else
+    return 1
+  fi
+}
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+detect_release_target() {
+  local os arch
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  case "$os" in
+    Linux)
+      case "$arch" in
+        x86_64|amd64) echo "x86_64-unknown-linux-gnu" ;;
+        aarch64|arm64) echo "aarch64-unknown-linux-gnu" ;;
+        *) return 1 ;;
+      esac
+      ;;
+    Darwin)
+      case "$arch" in
+        arm64|aarch64) echo "aarch64-apple-darwin" ;;
+        x86_64) echo "x86_64-apple-darwin" ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Try to fetch the prebuilt release archive for this platform. Returns non-zero
+# (so the caller falls back to a source build) when no matching asset exists or
+# the download fails. Aborts on a checksum mismatch.
+try_prebuilt_release() {
+  local target asset base sums expected actual dl
+  target="$(detect_release_target)" || { echo "No prebuilt megacook target for $(uname -s)/$(uname -m)."; return 1; }
+  asset="megacook-${target}.tar.gz"
+  base="${REPO%.git}"
+  base="${base%/}"
+  if [[ -n "${MEGACOOK_VERSION:-}" ]]; then
+    base="$base/releases/download/$MEGACOOK_VERSION"
+  else
+    base="$base/releases/latest/download"
+  fi
+  dl="$WORK_DIR/download"
+  mkdir -p "$dl"
+  echo "Looking for prebuilt megacook ($asset) at $base ..."
+  if ! download_file "$base/$asset" "$dl/$asset"; then
+    echo "Prebuilt download unavailable."
+    return 1
+  fi
+  if ! download_file "$base/SHA256SUMS" "$dl/SHA256SUMS"; then
+    echo "Could not download SHA256SUMS for verification."
+    return 1
+  fi
+  expected="$(awk -v f="$asset" '{ n=$2; sub(/^\*/, "", n); if (n == f) { print $1; exit } }' "$dl/SHA256SUMS")"
+  actual="$(sha256_of "$dl/$asset" || true)"
+  if [[ -z "$expected" || -z "$actual" ]]; then
+    echo "No checksum available for $asset."
+    return 1
+  fi
+  if [[ "$expected" != "$actual" ]]; then
+    echo "Error: SHA256 mismatch for $asset (expected $expected, got $actual). Aborting." >&2
+    exit 1
+  fi
+  echo "Verified SHA256 of $asset."
+  mkdir -p "$WORK_DIR/prebuilt"
+  tar -xzf "$dl/$asset" -C "$WORK_DIR/prebuilt"
+  if [[ ! -f "$WORK_DIR/prebuilt/megacook" ]]; then
+    echo "Prebuilt archive did not contain megacook."
+    return 1
+  fi
+  chmod +x "$WORK_DIR/prebuilt/megacook"
+  SRC_DIR="$WORK_DIR/prebuilt"
+  BUILT_BIN="$WORK_DIR/prebuilt/megacook"
+  echo "Using prebuilt megacook release binary for $target."
+  return 0
+}
+
+build_from_source_fallback() {
+  if local_src="$(find_local_source_dir 2>/dev/null)"; then
+    build_from_source_dir "$local_src"
+  else
+    command -v git >/dev/null 2>&1 || { echo "Error: git is required to build megacook from source." >&2; exit 1; }
+    command -v cargo >/dev/null 2>&1 || { echo "Error: cargo is required to build megacook from source (install Rust >= 1.99 from https://rustup.rs)." >&2; exit 1; }
+    git clone --depth 1 "$REPO" "$WORK_DIR/megacook"
+    build_from_source_dir "$WORK_DIR/megacook"
+  fi
+}
+
 if [[ -n "$PREBUILT_BIN" ]]; then
   BUILT_BIN="$PREBUILT_BIN"
   if local_src="$(find_local_source_dir 2>/dev/null)"; then
     SRC_DIR="$local_src"
   fi
 elif [[ -n "$ZIP_FILE" ]]; then
-  TMP_ZIP="$(mktemp -d)"
-  trap 'rm -rf "$TMP_ZIP"' EXIT
-  unzip -q "$ZIP_FILE" -d "$TMP_ZIP"
-  CARGO_TOML="$(find "$TMP_ZIP" -maxdepth 2 -name Cargo.toml | head -n 1)"
+  unzip -q "$ZIP_FILE" -d "$WORK_DIR/zip"
+  CARGO_TOML="$(find "$WORK_DIR/zip" -maxdepth 2 -name Cargo.toml | head -n 1)"
   if [[ -z "$CARGO_TOML" ]]; then
     echo "Error: Cargo.toml not found inside $ZIP_FILE" >&2
     exit 1
@@ -226,13 +337,13 @@ elif [[ "$FORCE_LOCAL" -eq 1 ]]; then
     echo "Error: --local specified, but Cargo.toml for megacook was not found in $SCRIPT_DIR or cwd." >&2
     exit 1
   fi
-elif local_src="$(find_local_source_dir 2>/dev/null)"; then
-  build_from_source_dir "$local_src"
+elif [[ "$FROM_SOURCE" -eq 0 ]] && try_prebuilt_release; then
+  :
 else
-  TMP_CLONE="$(mktemp -d)"
-  trap 'rm -rf "$TMP_CLONE"' EXIT
-  git clone --depth 1 "$REPO" "$TMP_CLONE/megacook"
-  build_from_source_dir "$TMP_CLONE/megacook"
+  if [[ "$FROM_SOURCE" -eq 0 ]]; then
+    echo "Falling back to building megacook from source with cargo..."
+  fi
+  build_from_source_fallback
 fi
 
 # Stop any running megacook instance cleanly before replacing binaries

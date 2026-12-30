@@ -1,9 +1,8 @@
 name: Release megacook
 
+# Manual only: release assets are built and uploaded by hand. Running this on a tag
+# would rebuild every platform and overwrite the published archives and SHA256SUMS.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -133,7 +132,7 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd artifacts
-          sha256sum megacook-* > SHA256SUMS.txt
+          sha256sum megacook-* > SHA256SUMS
 
       - name: Create Release
         uses: softprops/action-gh-release@v2

@@ -1,19 +1,31 @@
 ---
-name: megacook-setup
-description: Download, install, and configure megacook (native prompt precision assistant and ghost overlay) on macOS, Linux (Wayland/Hyprland & X11), or Windows, including agent hooks, accessibility permissions, and diagnostics.
+name: setup-megacook
+description: Download and install megacook (native prompt precision assistant and ghost overlay) on macOS, Linux (Wayland/Hyprland & X11), or Windows, including agent hooks, accessibility permissions, and diagnostics.
 ---
 
-# megacook Setup Skill
+# setup-megacook — megacook Setup Skill
 
-Follow this skill to install and configure **megacook** on the user's machine from a GitHub release, a local checkout, or a source zip archive.
+Use this skill when asked to download, install, update, or uninstall **megacook** on a user's machine. megacook works fully without this skill; the skill only installs it. By default the installers download the prebuilt release binary for the user's OS and CPU from GitHub Releases and verify its SHA256, so Rust is not required. They fall back to building from source with cargo only if no matching prebuilt binary can be downloaded.
 
 Default repository: `https://github.com/yogeshsuryag/megacook` (override with `MEGACOOK_REPO`).
 
 ---
 
+## 0. Get This Skill (optional)
+
+Any agent can install this setup skill with Vercel's skills CLI:
+
+```bash
+npx skills add yogeshsuryag/megacook --skill setup-megacook
+```
+
+`npx skills add yogeshsuryag/megacook` lists the skills in the repository.
+
+---
+
 ## 1. Choose the Install Source
 
-### Option A — From GitHub Releases (once published)
+### Option A — Prebuilt release binaries (default, recommended)
 - **macOS / Linux:**
   ```bash
   curl -fsSL "${MEGACOOK_REPO:-https://github.com/yogeshsuryag/megacook}/raw/main/install.sh" | bash
@@ -24,7 +36,9 @@ Default repository: `https://github.com/yogeshsuryag/megacook` (override with `M
   irm "$repo/raw/main/install.ps1" | iex
   ```
 
-### Option B — From a Local Git Checkout
+To force a source build instead, add `--from-source` (macOS/Linux) or `-FromSource` (Windows).
+
+### Option B — From a Local Git Checkout (builds from source)
 - **macOS / Linux:**
   ```bash
   ./install.sh --local /path/to/megacook
