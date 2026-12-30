@@ -18,18 +18,22 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            asset: x86_64-unknown-linux-gnu
             archive: tar.gz
             bin: megacook
           - os: macos-14
             target: aarch64-apple-darwin
+            asset: aarch64-apple-darwin
             archive: tar.gz
             bin: megacook
           - os: macos-14
             target: x86_64-apple-darwin
+            asset: x86_64-apple-darwin
             archive: tar.gz
             bin: megacook
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            asset: x86_64-pc-windows
             archive: zip
             bin: megacook.exe
 
@@ -109,13 +113,13 @@ jobs:
           Copy-Item target\${{ matrix.target }}\release\megacook-gui.exe dist\
           Copy-Item assets\icons\* dist\assets\icons\
           Copy-Item LICENSE, THIRD_PARTY_LICENSES.md, README.md, install.ps1 dist\
-          Compress-Archive -Path dist\* -DestinationPath "megacook-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist\* -DestinationPath "megacook-x86_64-pc-windows.zip"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: megacook-${{ matrix.target }}
-          path: megacook-${{ matrix.target }}.${{ matrix.archive }}
+          path: megacook-${{ matrix.asset }}.${{ matrix.archive }}
 
   publish:
     name: Publish GitHub Release

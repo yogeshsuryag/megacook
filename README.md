@@ -15,7 +15,7 @@ The installers download the prebuilt `v0.1.0` release binary for your OS and CPU
 | Linux x86_64 | `megacook-x86_64-unknown-linux-gnu.tar.gz` |
 | macOS Apple Silicon | `megacook-aarch64-apple-darwin.tar.gz` |
 | macOS Intel | `megacook-x86_64-apple-darwin.tar.gz` |
-| Windows x86_64 | `megacook-x86_64-pc-windows-gnu.zip` |
+| Windows x86_64 | `megacook-x86_64-pc-windows.zip` |
 
 All assets are listed with checksums in `SHA256SUMS`.
 
@@ -23,7 +23,7 @@ All assets are listed with checksums in `SHA256SUMS`.
 ```bash
 # Download and install the prebuilt binary, app entry (.desktop + icons / ~/Applications/megacook.app),
 # login autostart, coding-agent hooks, and automatic CLI wrapper shims (opt out with --no-shims or --no-autostart)
-curl -fsSL https://github.com/yogeshsuryag/megacook/raw/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/yogeshsuryag/megacook/main/install.sh | bash
 
 # From a checkout: --local builds from source; --from-source forces a cargo build; --zip installs from a source zip
 bash install.sh --local
@@ -36,7 +36,7 @@ bash install.sh --uninstall
 ```powershell
 # Installs the prebuilt megacook.exe (CLI) + megacook-gui.exe (zero-console GUI launcher), Start Menu shortcut,
 # HKCU Run autostart, hooks, and automatic CLI shims (opt out with -NoShims or -NoAutostart)
-irm https://github.com/yogeshsuryag/megacook/raw/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/yogeshsuryag/megacook/main/install.ps1 | iex
 
 # From a checkout: -Local builds from source; -FromSource forces a cargo build; -Zip installs from a source zip
 .\install.ps1 -Local

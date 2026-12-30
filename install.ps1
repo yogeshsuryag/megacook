@@ -98,7 +98,7 @@ function Get-ReleaseTargets {
   $arch = $env:PROCESSOR_ARCHITEW6432
   if ([string]::IsNullOrWhiteSpace($arch)) { $arch = $env:PROCESSOR_ARCHITECTURE }
   switch ("$arch".ToUpperInvariant()) {
-    "AMD64" { return @("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu") }
+    "AMD64" { return @("x86_64-pc-windows") }
     "ARM64" { return @("aarch64-pc-windows-msvc") }
     default { return @() }
   }

@@ -2,7 +2,11 @@
 set -euo pipefail
 
 # megacook installer for Linux and macOS
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Pipe-safe: when run as `curl ... | bash`, BASH_SOURCE[0] is unset; there is no script dir then.
+SCRIPT_DIR=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
 REPO="${MEGACOOK_REPO:-https://github.com/yogeshsuryag/megacook}"
 PREFIX="${MEGACOOK_PREFIX:-$HOME/.local/bin}"
 INSTALL_HOOKS=1
@@ -191,7 +195,7 @@ SRC_DIR=""
 BUILT_BIN=""
 
 find_local_source_dir() {
-  if [[ -f "$SCRIPT_DIR/Cargo.toml" ]] && grep -q 'name = "megacook"' "$SCRIPT_DIR/Cargo.toml" 2>/dev/null; then
+  if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/Cargo.toml" ]] && grep -q 'name = "megacook"' "$SCRIPT_DIR/Cargo.toml" 2>/dev/null; then
     echo "$SCRIPT_DIR"
     return 0
   fi

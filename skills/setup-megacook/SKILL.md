@@ -28,12 +28,11 @@ npx skills add yogeshsuryag/megacook --skill setup-megacook
 ### Option A — Prebuilt release binaries (default, recommended)
 - **macOS / Linux:**
   ```bash
-  curl -fsSL "${MEGACOOK_REPO:-https://github.com/yogeshsuryag/megacook}/raw/main/install.sh" | bash
+  curl -fsSL "https://raw.githubusercontent.com/yogeshsuryag/megacook/main/install.sh" | bash
   ```
 - **Windows (PowerShell):**
   ```powershell
-  $repo = if ($env:MEGACOOK_REPO) { $env:MEGACOOK_REPO } else { "https://github.com/yogeshsuryag/megacook" }
-  irm "$repo/raw/main/install.ps1" | iex
+  irm "https://raw.githubusercontent.com/yogeshsuryag/megacook/main/install.ps1" | iex
   ```
 
 To force a source build instead, add `--from-source` (macOS/Linux) or `-FromSource` (Windows).
